@@ -31,7 +31,7 @@ import {
   CATEGORY_SHORT_LABELS,
   evaluateFacilityForDriver,
   formatMinutesAgo,
-  SOURCE_LABELS,
+  getSourceClassification,
 } from '../lib/availabilityEngine';
 import { NAGPUR_DESTINATIONS } from '../data/nagpurSeed';
 import { SmartLaneMap } from './SmartLaneMap';
@@ -43,6 +43,8 @@ interface DriverDiscoveryViewProps {
   vehicles: Vehicle[];
   userProfile: UserProfile | null;
   freshnessLimitMin: number;
+  defaultLimitedThresholdPct: number;
+  uiClockMs: number;
   isDemoPreviewOnly: boolean;
   onRequireAuth: () => void;
   onBookReservation: (params: {
@@ -73,6 +75,8 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
   vehicles,
   userProfile,
   freshnessLimitMin,
+  defaultLimitedThresholdPct,
+  uiClockMs,
   isDemoPreviewOnly,
   onRequireAuth,
   onBookReservation,
@@ -141,7 +145,15 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
   const evaluatedFacilities = useMemo(() => {
     const approved = facilities.filter((f) => f.legalStatus === 'approved');
     const evaluated = approved.map((f) =>
-      evaluateFacilityForDriver(f, userLocation.lat, userLocation.lng, vehicleType, freshnessLimitMin)
+      evaluateFacilityForDriver(
+        f,
+        userLocation.lat,
+        userLocation.lng,
+        vehicleType,
+        freshnessLimitMin,
+        uiClockMs,
+        defaultLimitedThresholdPct
+      )
     );
 
     const q = searchTerm.trim().toLowerCase();
@@ -175,6 +187,8 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
     userLocation,
     vehicleType,
     freshnessLimitMin,
+    defaultLimitedThresholdPct,
+    uiClockMs,
     searchTerm,
     selectedCategory,
     maxDistanceKm,
@@ -723,9 +737,12 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
 
                           <p className="text-xs text-emerald-800 mt-2">{fac.recommendationReason}</p>
 
-                          <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                            <span>{SOURCE_LABELS[fac.availabilitySource]}</span>
-                            <span className="tabular-nums">Updated {formatMinutesAgo(fac.minutesSinceUpdate)}</span>
+                          <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500">
+                            <span>{getSourceClassification(fac.availabilitySource, fac.isDemo).badgeLabel}</span>
+                            <span className="tabular-nums">
+                              Verified {formatMinutesAgo(fac.minutesSinceUpdate)}
+                              {fac.statusDiffersFromPersisted ? ' · Local UNKNOWN override' : ''}
+                            </span>
                           </div>
                         </button>
                       );
@@ -823,8 +840,19 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                           </span>
                         </div>
                         <div>
-                          <strong>Source:</strong> {SOURCE_LABELS[selectedFacility.availabilitySource]} · Updated{' '}
-                          {formatMinutesAgo(selectedFacility.minutesSinceUpdate)}
+                          <strong>Source:</strong>{' '}
+                          {getSourceClassification(selectedFacility.availabilitySource, selectedFacility.isDemo).badgeLabel} ·
+                          Verified {formatMinutesAgo(selectedFacility.minutesSinceUpdate)}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          <strong>Evaluation Sync:</strong>{' '}
+                          {selectedFacility.statusDiffersFromPersisted
+                            ? `Local UI recalculated ${selectedFacility.availabilityState} (persisted was ${selectedFacility.persistedStatus})`
+                            : `Persisted ${selectedFacility.persistedStatus || selectedFacility.availabilityState}`}
+                          {selectedFacility.lastEvaluatedAt
+                            ? ` · Last evaluated ${new Date(selectedFacility.lastEvaluatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                            : ''}
+                          {` · LIMITED <=${selectedFacility.effectiveThresholdPct}%`}
                         </div>
                         <div>
                           <strong>Permitted Vehicles:</strong>{' '}

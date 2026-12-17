@@ -80,10 +80,32 @@
         "temporaryFull": { "type": "boolean" },
         "availabilitySource": {
           "type": "string",
-          "enum": ["cctv_cv", "bay_sensors", "gate_counter", "owner_manual", "driver_report", "simulated_demo"]
+          "enum": ["cctv_cv", "bay_sensors", "gate_counter", "owner_manual", "authorized_integration", "driver_report", "simulated_demo"]
         },
         "availabilityConfidence": { "type": "number" },
         "lastUpdatedMs": { "type": "number" },
+        "lastVerifiedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "lastEvaluatedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "evaluatedStatus": {
+          "type": "string",
+          "enum": ["FREE", "LIMITED", "FULL", "UNKNOWN", "CLOSED"]
+        },
+        "limitedThresholdPct": { "type": "number" },
+        "freshnessThresholdMin": { "type": "number" },
+        "lastStatusReason": { "type": "string", "maxLength": 240 },
+        "lastEvaluationOrigin": {
+          "type": "string",
+          "enum": [
+            "scheduled_coordinator",
+            "immediate_booking",
+            "immediate_cancellation",
+            "immediate_checkin",
+            "immediate_checkout",
+            "immediate_operator",
+            "immediate_authority",
+            "initial_seed"
+          ]
+        },
         "approvalRef": { "type": "string", "maxLength": 120 },
         "approvalValidUntil": { "type": "string", "maxLength": 40 },
         "lastReservationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -262,6 +284,49 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "actorUid", "actorRole", "action", "targetType", "targetId", "createdAt"]
+    },
+    "SchedulerLease": {
+      "title": "SchedulerLease",
+      "description": "Distributed lease lock preventing duplicate 120-second availability evaluation cycles.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "holderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "holderRole": { "type": "string", "enum": ["authority", "owner"] },
+        "holderSessionId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "scope": { "type": "string", "enum": ["network_all", "operator_authorized"] },
+        "cycleNumber": { "type": "integer" },
+        "cycleIntervalSec": { "type": "integer" },
+        "acquiredAtMs": { "type": "number" },
+        "leaseExpiresAtMs": { "type": "number" },
+        "nextCycleAtMs": { "type": "number" },
+        "lastCompletedAtMs": { "type": "number" },
+        "lastEvaluatedCount": { "type": "integer" },
+        "lastUpdatedCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["running", "idle", "error"] },
+        "lastError": { "type": "string", "maxLength": 240 },
+        "cycleStartedAtServer": { "type": "string", "format": "date-time" },
+        "updatedAtServer": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "holderUid",
+        "holderRole",
+        "holderSessionId",
+        "scope",
+        "cycleNumber",
+        "cycleIntervalSec",
+        "acquiredAtMs",
+        "leaseExpiresAtMs",
+        "nextCycleAtMs",
+        "lastEvaluatedCount",
+        "lastUpdatedCount",
+        "status",
+        "cycleStartedAtServer",
+        "updatedAtServer",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -304,6 +369,10 @@
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Platform governance audit logs"
+    },
+    "/systemLocks/{lockId}": {
+      "schema": { "$ref": "#/entities/SchedulerLease" },
+      "description": "Distributed coordinator lease lock for 120s availability scheduler"
     }
   }
 }

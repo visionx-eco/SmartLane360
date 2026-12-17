@@ -40,7 +40,13 @@ import {
   buildNagpurDemoFacilities,
   buildNagpurRestrictedSegments,
 } from '../data/nagpurSeed';
-import { isApprovalExpired, isWithinOperatingHours } from './availabilityEngine';
+import {
+  computeAvailabilityState,
+  DEFAULT_FRESHNESS_LIMIT_MIN,
+  DEFAULT_LIMITED_THRESHOLD_PCT,
+  isApprovalExpired,
+  isWithinOperatingHours,
+} from './availabilityEngine';
 
 export const DEMO_OPERATOR_UID = 'demo_operator_nagpur';
 export const DEMO_OPERATOR_NAME = 'Nagpur Demo Operator';
@@ -392,10 +398,30 @@ export async function bookReservationAtomic(params: {
         throw new Error('No bays remaining — atomic capacity check prevented overbooking.');
       }
 
+      const nextOccupied = liveFacility.occupiedSpaces + 1;
+      const postFacility: ParkingFacility = {
+        ...liveFacility,
+        occupiedSpaces: nextOccupied,
+        lastUpdatedMs: nowMs,
+        lastVerifiedAt: isoNow,
+        lastEvaluatedAt: isoNow,
+      };
+      const postAvail = computeAvailabilityState(
+        postFacility,
+        DEFAULT_FRESHNESS_LIMIT_MIN,
+        nowMs,
+        DEFAULT_LIMITED_THRESHOLD_PCT
+      );
+
       tx.update(facilityRef, {
-        occupiedSpaces: liveFacility.occupiedSpaces + 1,
+        occupiedSpaces: nextOccupied,
         lastReservationId: reservationId,
         lastUpdatedMs: nowMs,
+        lastVerifiedAt: isoNow,
+        lastEvaluatedAt: isoNow,
+        evaluatedStatus: postAvail.state,
+        lastStatusReason: postAvail.statusReason.slice(0, 240),
+        lastEvaluationOrigin: 'immediate_booking',
         updatedAt: isoNow,
       });
       tx.set(reservationRef, reservation);
@@ -449,10 +475,29 @@ export async function cancelReservationAtomic(reservation: Reservation): Promise
       if (facSnap.exists()) {
         const liveFac = facSnap.data() as ParkingFacility;
         if (liveFac.occupiedSpaces > 0) {
+          const nextOccupied = liveFac.occupiedSpaces - 1;
+          const postFacility: ParkingFacility = {
+            ...liveFac,
+            occupiedSpaces: nextOccupied,
+            lastUpdatedMs: nowMs,
+            lastVerifiedAt: isoNow,
+            lastEvaluatedAt: isoNow,
+          };
+          const postAvail = computeAvailabilityState(
+            postFacility,
+            DEFAULT_FRESHNESS_LIMIT_MIN,
+            nowMs,
+            DEFAULT_LIMITED_THRESHOLD_PCT
+          );
           tx.update(facilityRef, {
-            occupiedSpaces: liveFac.occupiedSpaces - 1,
+            occupiedSpaces: nextOccupied,
             lastReservationId: reservation.id,
             lastUpdatedMs: nowMs,
+            lastVerifiedAt: isoNow,
+            lastEvaluatedAt: isoNow,
+            evaluatedStatus: postAvail.state,
+            lastStatusReason: postAvail.statusReason.slice(0, 240),
+            lastEvaluationOrigin: 'immediate_cancellation',
             updatedAt: isoNow,
           });
         }
@@ -531,11 +576,14 @@ export async function validateQrPassAtomic(params: {
   }
 
   const resRef = doc(db, 'reservations', found.id);
-  const isoNow = new Date().toISOString();
+  const facRef = doc(db, 'facilities', found.facilityId);
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs).toISOString();
 
   try {
     const updated = await runTransaction(db, async (tx) => {
       const snap = await tx.get(resRef);
+      const facSnap = await tx.get(facRef);
       if (!snap.exists()) throw new Error('Reservation not found.');
       const live = snap.data() as Reservation;
 
@@ -545,10 +593,10 @@ export async function validateQrPassAtomic(params: {
       if (live.status === 'cancelled') {
         throw new Error('Rejected: This reservation was cancelled.');
       }
-      if (live.status === 'expired' || Date.now() > new Date(live.validUntil).getTime()) {
+      if (live.status === 'expired' || nowMs > new Date(live.validUntil).getTime()) {
         throw new Error('Rejected: QR arrival validity window has expired.');
       }
-      if (Date.now() < new Date(live.validFrom).getTime()) {
+      if (nowMs < new Date(live.validFrom).getTime()) {
         throw new Error(
           `Not yet valid: arrival window opens at ${new Date(live.validFrom).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
         );
@@ -560,6 +608,33 @@ export async function validateQrPassAtomic(params: {
         validatedBy: params.validatorUid,
         updatedAt: isoNow,
       });
+
+      if (facSnap.exists()) {
+        const liveFac = facSnap.data() as ParkingFacility;
+        const postFacility: ParkingFacility = {
+          ...liveFac,
+          availabilitySource: 'gate_counter',
+          lastUpdatedMs: nowMs,
+          lastVerifiedAt: isoNow,
+          lastEvaluatedAt: isoNow,
+        };
+        const postAvail = computeAvailabilityState(
+          postFacility,
+          DEFAULT_FRESHNESS_LIMIT_MIN,
+          nowMs,
+          DEFAULT_LIMITED_THRESHOLD_PCT
+        );
+        tx.update(facRef, {
+          availabilitySource: 'gate_counter',
+          lastUpdatedMs: nowMs,
+          lastVerifiedAt: isoNow,
+          lastEvaluatedAt: isoNow,
+          evaluatedStatus: postAvail.state,
+          lastStatusReason: postAvail.statusReason.slice(0, 240),
+          lastEvaluationOrigin: 'immediate_checkin',
+          updatedAt: isoNow,
+        });
+      }
 
       return {
         ...live,
@@ -603,7 +678,7 @@ export async function registerOwnerFacility(params: {
   const id = makeId('fac');
   const nowMs = Date.now();
   const isoNow = new Date(nowMs).toISOString();
-  const facility: ParkingFacility = {
+  const initialFacility: ParkingFacility = {
     ...params.payload,
     id,
     ownerId: params.ownerId,
@@ -613,9 +688,25 @@ export async function registerOwnerFacility(params: {
     isClosed: false,
     temporaryFull: false,
     lastUpdatedMs: nowMs,
+    lastVerifiedAt: isoNow,
+    lastEvaluatedAt: isoNow,
+    limitedThresholdPct: params.payload.limitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT,
+    freshnessThresholdMin: params.payload.freshnessThresholdMin ?? DEFAULT_FRESHNESS_LIMIT_MIN,
+    lastEvaluationOrigin: 'immediate_operator',
     isDemo: false,
     createdAt: isoNow,
     updatedAt: isoNow,
+  };
+  const initComputed = computeAvailabilityState(
+    initialFacility,
+    DEFAULT_FRESHNESS_LIMIT_MIN,
+    nowMs,
+    DEFAULT_LIMITED_THRESHOLD_PCT
+  );
+  const facility: ParkingFacility = {
+    ...initialFacility,
+    evaluatedStatus: initComputed.state,
+    lastStatusReason: initComputed.statusReason.slice(0, 240),
   };
 
   try {
@@ -634,15 +725,172 @@ export async function registerOwnerFacility(params: {
   }
 }
 
+export async function checkoutReservationAtomic(params: {
+  reservation: Reservation;
+  actorUid: string;
+  actorRole: 'owner' | 'authority';
+  actorName: string;
+}): Promise<{ previousCount: number; newCount: number }> {
+  const resRef = doc(db, 'reservations', params.reservation.id);
+  const facRef = doc(db, 'facilities', params.reservation.facilityId);
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs).toISOString();
+  const logId = makeId('occ');
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      const resSnap = await tx.get(resRef);
+      const facSnap = await tx.get(facRef);
+      if (!resSnap.exists()) throw new Error('Reservation record not found.');
+      const liveRes = resSnap.data() as Reservation;
+      if (liveRes.status !== 'checked_in') {
+        throw new Error(`Only checked-in vehicles can be checked out (current status: ${liveRes.status}).`);
+      }
+
+      tx.update(resRef, {
+        status: 'completed',
+        updatedAt: isoNow,
+      });
+
+      let prev = 0;
+      let next = 0;
+      if (facSnap.exists()) {
+        const liveFac = facSnap.data() as ParkingFacility;
+        prev = liveFac.occupiedSpaces;
+        next = Math.max(0, prev - 1);
+        const postFacility: ParkingFacility = {
+          ...liveFac,
+          occupiedSpaces: next,
+          temporaryFull: false,
+          availabilitySource: 'gate_counter',
+          lastUpdatedMs: nowMs,
+          lastVerifiedAt: isoNow,
+          lastEvaluatedAt: isoNow,
+        };
+        const postAvail = computeAvailabilityState(
+          postFacility,
+          DEFAULT_FRESHNESS_LIMIT_MIN,
+          nowMs,
+          DEFAULT_LIMITED_THRESHOLD_PCT
+        );
+        tx.update(facRef, {
+          occupiedSpaces: next,
+          temporaryFull: false,
+          availabilitySource: 'gate_counter',
+          lastUpdatedMs: nowMs,
+          lastVerifiedAt: isoNow,
+          lastEvaluatedAt: isoNow,
+          evaluatedStatus: postAvail.state,
+          lastStatusReason: postAvail.statusReason.slice(0, 240),
+          lastEvaluationOrigin: 'immediate_checkout',
+          updatedAt: isoNow,
+        });
+
+        const log: OccupancyLog = {
+          id: logId,
+          facilityId: liveFac.id,
+          facilityName: liveFac.name,
+          facilityOwnerId: liveFac.ownerId,
+          previousCount: prev,
+          newCount: next,
+          source: 'gate_counter',
+          note: `Vehicle checkout (${liveRes.vehiclePlate} · ${liveRes.qrToken})`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          createdAt: isoNow,
+        };
+        tx.set(doc(db, 'occupancyLogs', logId), log);
+      }
+
+      return { previousCount: prev, newCount: next };
+    });
+
+    await writeAuditLog(
+      params.actorUid,
+      params.actorRole,
+      'CHECKOUT_RESERVATION',
+      'reservation',
+      params.reservation.id,
+      `Checked out ${params.reservation.vehiclePlate} (${result.previousCount} -> ${result.newCount})`
+    );
+    return result;
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `reservations/${params.reservation.id}`);
+  }
+}
+
+export async function updateFacilityAvailabilityPolicy(params: {
+  facilityId: string;
+  limitedThresholdPct: number;
+  freshnessThresholdMin: number;
+  actorUid: string;
+  actorRole: 'owner' | 'authority';
+}): Promise<void> {
+  const facilityRef = doc(db, 'facilities', params.facilityId);
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs).toISOString();
+  const clampedPct = Math.min(50, Math.max(1, Math.round(params.limitedThresholdPct)));
+  const clampedFreshMin = Math.min(120, Math.max(1, Math.round(params.freshnessThresholdMin)));
+
+  try {
+    const facName = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(facilityRef);
+      if (!snap.exists()) throw new Error('Facility not found.');
+      const fac = snap.data() as ParkingFacility;
+      const updatedFac: ParkingFacility = {
+        ...fac,
+        limitedThresholdPct: clampedPct,
+        freshnessThresholdMin: clampedFreshMin,
+      };
+      const postAvail = computeAvailabilityState(
+        updatedFac,
+        clampedFreshMin,
+        nowMs,
+        clampedPct
+      );
+      tx.update(facilityRef, {
+        limitedThresholdPct: clampedPct,
+        freshnessThresholdMin: clampedFreshMin,
+        evaluatedStatus: postAvail.state,
+        lastEvaluatedAt: isoNow,
+        lastStatusReason: postAvail.statusReason.slice(0, 240),
+        lastEvaluationOrigin:
+          params.actorRole === 'authority' ? 'immediate_authority' : 'immediate_operator',
+        updatedAt: isoNow,
+      });
+      return fac.name;
+    });
+
+    await writeAuditLog(
+      params.actorUid,
+      params.actorRole,
+      'UPDATE_AVAILABILITY_POLICY',
+      'facility',
+      params.facilityId,
+      `${facName}: LIMITED=${clampedPct}%, freshness=${clampedFreshMin}m`
+    );
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `facilities/${params.facilityId}`);
+  }
+}
+
 export async function updateOwnerOccupancy(params: {
   facilityId: string;
   mode: 'in' | 'out' | 'exact' | 'toggle_full' | 'toggle_closed';
   exactCount?: number;
   source: AvailabilitySource;
+  confidence?: number;
   note?: string;
   actorUid: string;
   actorName: string;
-}): Promise<{ previousCount: number; newCount: number }> {
+  actorRole?: 'owner' | 'authority';
+}): Promise<{ previousCount: number; newCount: number; evaluatedStatus: string }> {
   const facilityRef = doc(db, 'facilities', params.facilityId);
   const nowMs = Date.now();
   const isoNow = new Date(nowMs).toISOString();
@@ -675,18 +923,47 @@ export async function updateOwnerOccupancy(params: {
           throw new Error(`Recount must be between 0 and ${fac.totalCapacity}.`);
         }
         next = val;
+        if (val < fac.totalCapacity) nextFull = false;
       } else if (params.mode === 'toggle_full') {
         nextFull = !fac.temporaryFull;
       } else if (params.mode === 'toggle_closed') {
         nextClosed = !fac.isClosed;
       }
 
+      const nextConfidence =
+        params.confidence !== undefined
+          ? Math.min(100, Math.max(0, Math.round(params.confidence)))
+          : fac.availabilityConfidence ?? 95;
+      const isReliable = nextConfidence >= 50;
+
+      const postFacility: ParkingFacility = {
+        ...fac,
+        occupiedSpaces: next,
+        isClosed: nextClosed,
+        temporaryFull: nextFull,
+        availabilitySource: params.source,
+        availabilityConfidence: nextConfidence,
+        ...(isReliable ? { lastUpdatedMs: nowMs, lastVerifiedAt: isoNow } : {}),
+        lastEvaluatedAt: isoNow,
+      };
+      const postAvail = computeAvailabilityState(
+        postFacility,
+        DEFAULT_FRESHNESS_LIMIT_MIN,
+        nowMs,
+        DEFAULT_LIMITED_THRESHOLD_PCT
+      );
+
       tx.update(facilityRef, {
         occupiedSpaces: next,
         isClosed: nextClosed,
         temporaryFull: nextFull,
         availabilitySource: params.source,
-        lastUpdatedMs: nowMs,
+        availabilityConfidence: nextConfidence,
+        ...(isReliable ? { lastUpdatedMs: nowMs, lastVerifiedAt: isoNow } : {}),
+        lastEvaluatedAt: isoNow,
+        evaluatedStatus: postAvail.state,
+        lastStatusReason: postAvail.statusReason.slice(0, 240),
+        lastEvaluationOrigin: 'immediate_operator',
         updatedAt: isoNow,
       });
 
@@ -698,17 +975,39 @@ export async function updateOwnerOccupancy(params: {
         previousCount: prev,
         newCount: next,
         source: params.source,
-        note: params.note || params.mode,
+        note: params.note || `${params.mode} -> ${postAvail.state}`,
         actorUid: params.actorUid,
         actorName: params.actorName,
         createdAt: isoNow,
       };
       tx.set(doc(db, 'occupancyLogs', logId), log);
 
-      return { previousCount: prev, newCount: next };
+      return {
+        previousCount: prev,
+        newCount: next,
+        previousStatus: fac.evaluatedStatus || 'UNSET',
+        evaluatedStatus: postAvail.state,
+        facilityName: fac.name,
+        statusReason: postAvail.statusReason,
+      };
     });
 
-    return result;
+    if (result.previousStatus !== result.evaluatedStatus) {
+      await writeAuditLog(
+        params.actorUid,
+        params.actorRole || 'owner',
+        'OPERATOR_AVAILABILITY_UPDATE',
+        'facility',
+        params.facilityId,
+        `${result.facilityName}: ${result.previousStatus} -> ${result.evaluatedStatus} (${result.statusReason})`
+      );
+    }
+
+    return {
+      previousCount: result.previousCount,
+      newCount: result.newCount,
+      evaluatedStatus: result.evaluatedStatus,
+    };
   } catch (error) {
     if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
       throw error;
@@ -729,7 +1028,8 @@ export async function authorityVerifyFacility(params: {
   const facRef = doc(db, 'facilities', params.facility.id);
   const recId = makeId('ver');
   const recRef = doc(db, 'verificationRecords', recId);
-  const isoNow = new Date().toISOString();
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs).toISOString();
 
   const nextStatus =
     params.decision === 'approved'
@@ -739,6 +1039,21 @@ export async function authorityVerifyFacility(params: {
       : params.decision === 'requested_docs'
       ? 'under_review'
       : 'suspended';
+
+  const nextClosed = nextStatus !== 'approved';
+  const postFacility: ParkingFacility = {
+    ...params.facility,
+    legalStatus: nextStatus,
+    isClosed: nextClosed,
+    ...(params.decision === 'approved' ? { lastUpdatedMs: nowMs, lastVerifiedAt: isoNow } : {}),
+    lastEvaluatedAt: isoNow,
+  };
+  const postAvail = computeAvailabilityState(
+    postFacility,
+    DEFAULT_FRESHNESS_LIMIT_MIN,
+    nowMs,
+    DEFAULT_LIMITED_THRESHOLD_PCT
+  );
 
   const record: VerificationRecord = {
     id: recId,
@@ -759,7 +1074,12 @@ export async function authorityVerifyFacility(params: {
     const batch = writeBatch(db);
     batch.update(facRef, {
       legalStatus: nextStatus,
-      isClosed: nextStatus !== 'approved' ? true : false,
+      isClosed: nextClosed,
+      ...(params.decision === 'approved' ? { lastUpdatedMs: nowMs, lastVerifiedAt: isoNow } : {}),
+      lastEvaluatedAt: isoNow,
+      evaluatedStatus: postAvail.state,
+      lastStatusReason: postAvail.statusReason.slice(0, 240),
+      lastEvaluationOrigin: 'immediate_authority',
       ...(params.approvalRef ? { approvalRef: params.approvalRef.trim() } : {}),
       ...(params.validUntil ? { approvalValidUntil: params.validUntil } : {}),
       updatedAt: isoNow,

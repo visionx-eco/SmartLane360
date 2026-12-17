@@ -14,10 +14,18 @@ import {
   DataSourceMode,
   ParkingFacility,
   RestrictedSegment,
+  SchedulerLease,
   UserProfile,
   VerificationRecord,
 } from '../types/smartlane';
-import { CATEGORY_LABELS } from '../lib/availabilityEngine';
+import {
+  CATEGORY_LABELS,
+  computeAvailabilityState,
+  DEFAULT_FRESHNESS_LIMIT_MIN,
+  DEFAULT_LIMITED_THRESHOLD_PCT,
+  formatMinutesAgo,
+  getSourceClassification,
+} from '../lib/availabilityEngine';
 import type { SeedNetworkResult } from '../lib/smartlaneApi';
 
 interface AuthorityPortalViewProps {
@@ -29,9 +37,18 @@ interface AuthorityPortalViewProps {
   auditLogs: AuditLog[];
   managedUsers: UserProfile[];
   dataMode: DataSourceMode;
+  freshnessLimitMin: number;
+  defaultLimitedThresholdPct: number;
+  uiClockMs: number;
+  schedulerLease: SchedulerLease | null;
   onSeedDemoNetwork: () => Promise<SeedNetworkResult>;
   onAssignUserRole: (targetUid: string, nextRole: 'driver' | 'owner') => Promise<void>;
   onSetDemoFacilityAccess: (targetOperatorUid: string, grantAccess: boolean) => Promise<number>;
+  onUpdateFacilityPolicy?: (params: {
+    facilityId: string;
+    limitedThresholdPct: number;
+    freshnessThresholdMin: number;
+  }) => Promise<void>;
   onVerifyFacility: (params: {
     facility: ParkingFacility;
     decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked';
@@ -57,9 +74,14 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
   auditLogs,
   managedUsers,
   dataMode,
+  freshnessLimitMin,
+  defaultLimitedThresholdPct,
+  uiClockMs,
+  schedulerLease,
   onSeedDemoNetwork,
   onAssignUserRole,
   onSetDemoFacilityAccess,
+  onUpdateFacilityPolicy,
   onVerifyFacility,
   onCreateRestrictedSegment,
   onResolveComplaint,
@@ -71,6 +93,8 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
   const [validUntil, setValidUntil] = useState('2028-03-31');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [policyThresholdInput, setPolicyThresholdInput] = useState<number>(DEFAULT_LIMITED_THRESHOLD_PCT);
+  const [policyFreshnessInput, setPolicyFreshnessInput] = useState<number>(DEFAULT_FRESHNESS_LIMIT_MIN);
 
   // Restricted segment form
   const [roadName, setRoadName] = useState('');
@@ -115,6 +139,18 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
   }
 
   const selectedFacility = facilities.find((f) => f.id === selectedId) || facilities[0] || null;
+  const selectedAvail = selectedFacility
+    ? computeAvailabilityState(selectedFacility, freshnessLimitMin, uiClockMs, defaultLimitedThresholdPct)
+    : null;
+  const selectedSourceInfo = selectedFacility
+    ? getSourceClassification(selectedFacility.availabilitySource, selectedFacility.isDemo)
+    : null;
+
+  const selectFacilityForInspect = (fac: ParkingFacility) => {
+    setSelectedId(fac.id);
+    setPolicyThresholdInput(fac.limitedThresholdPct ?? defaultLimitedThresholdPct);
+    setPolicyFreshnessInput(fac.freshnessThresholdMin ?? freshnessLimitMin);
+  };
 
   const handleDecision = async (decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked') => {
     if (!selectedFacility) return;
@@ -261,6 +297,35 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
             </span>
           </div>
         </div>
+
+        {/* 120s Lease-Locked Availability Coordinator Status */}
+        <div className="border-t border-slate-800 pt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[11px] text-emerald-400">
+              120s AVAILABILITY COORDINATOR
+            </span>
+            {schedulerLease ? (
+              <span>
+                Cycle #{schedulerLease.cycleNumber} · Status:{' '}
+                <strong className="uppercase text-white">{schedulerLease.status}</strong> · Holder:{' '}
+                <span className="uppercase">{schedulerLease.holderRole}</span> ({schedulerLease.scope.replace(/_/g, ' ')})
+              </span>
+            ) : (
+              <span>
+                Lease standby — first authenticated Authority/Operator cycle acquires <code className="font-mono">systemLocks/availabilityScheduler</code>.
+              </span>
+            )}
+          </div>
+          {schedulerLease && (
+            <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+              Evaluated {schedulerLease.lastEvaluatedCount} · Persisted changes {schedulerLease.lastUpdatedCount}
+              {schedulerLease.lastCompletedAtMs
+                ? ` · Last sync ${new Date(schedulerLease.lastCompletedAtMs).toLocaleTimeString()}`
+                : ''}
+              {schedulerLease.lastError ? ` · Error: ${schedulerLease.lastError}` : ''}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}
@@ -307,40 +372,50 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-2.5 max-h-[600px] overflow-y-auto">
             <h3 className="text-base font-bold text-slate-900 mb-2">Submitted & Active Facilities</h3>
-            {facilities.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setSelectedId(f.id)}
-                className={`w-full text-left p-3.5 rounded-xl border transition-colors ${
-                  selectedFacility?.id === f.id
-                    ? 'border-emerald-600 bg-emerald-50/40'
-                    : 'border-slate-200 hover:border-slate-300'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 truncate">{f.name}</span>
-                  <span
-                    className={`px-2 py-0.5 text-[11px] font-semibold uppercase rounded border shrink-0 ${
-                      f.legalStatus === 'approved'
-                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                        : f.legalStatus === 'rejected' || f.legalStatus === 'suspended'
-                        ? 'bg-rose-50 text-rose-800 border-rose-200'
-                        : 'bg-amber-50 text-amber-800 border-amber-200'
-                    }`}
-                  >
-                    {f.legalStatus}
-                  </span>
-                </div>
-                <div className="text-xs text-slate-500 mt-1">
-                  {CATEGORY_LABELS[f.category]} · {f.area || 'Nagpur'} · Cap {f.totalCapacity}
-                </div>
-              </button>
-            ))}
+            {facilities.map((f) => {
+              const fAvail = computeAvailabilityState(f, freshnessLimitMin, uiClockMs, defaultLimitedThresholdPct);
+              const differs = Boolean(f.evaluatedStatus && f.evaluatedStatus !== fAvail.state);
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => selectFacilityForInspect(f)}
+                  className={`w-full text-left p-3.5 rounded-xl border transition-colors ${
+                    selectedFacility?.id === f.id
+                      ? 'border-emerald-600 bg-emerald-50/40'
+                      : 'border-slate-200 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-sm font-semibold text-slate-900 truncate">{f.name}</span>
+                    <span
+                      className={`px-2 py-0.5 text-[11px] font-semibold uppercase rounded border shrink-0 ${
+                        f.legalStatus === 'approved'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : f.legalStatus === 'rejected' || f.legalStatus === 'suspended'
+                          ? 'bg-rose-50 text-rose-800 border-rose-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}
+                    >
+                      {f.legalStatus}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-500 mt-1 flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      {CATEGORY_LABELS[f.category]} · Cap {f.totalCapacity}
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-700 shrink-0">
+                      {fAvail.state}
+                      {differs ? ` (DB: ${f.evaluatedStatus})` : ''}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
 
           <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-            {selectedFacility ? (
+            {selectedFacility && selectedAvail && selectedSourceInfo ? (
               <>
                 <div className="border-b border-slate-200 pb-4">
                   <div className="text-xs text-slate-500">
@@ -352,23 +427,47 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg p-3">
                   <div>
-                    <span className="text-slate-500 block">Status</span>
+                    <span className="text-slate-500 block">Legal Status</span>
                     <span className="font-bold uppercase text-slate-900">{selectedFacility.legalStatus}</span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block">Capacity</span>
-                    <span className="font-bold text-slate-900 tabular-nums">{selectedFacility.totalCapacity}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">Entrance GPS</span>
-                    <span className="font-mono text-slate-900 tabular-nums">
-                      {selectedFacility.entranceLat.toFixed(4)}, {selectedFacility.entranceLng.toFixed(4)}
+                    <span className="text-slate-500 block">Live / Persisted Status</span>
+                    <span className="font-bold text-slate-900">
+                      {selectedAvail.state}
+                      {selectedFacility.evaluatedStatus && selectedFacility.evaluatedStatus !== selectedAvail.state
+                        ? ` (DB: ${selectedFacility.evaluatedStatus})`
+                        : ''}
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block">Origin Type</span>
-                    <span className="font-semibold text-slate-900">
-                      {selectedFacility.isDemo ? 'DEMO / SIMULATED' : 'Live Submission'}
+                    <span className="text-slate-500 block">Occupancy / Cap</span>
+                    <span className="font-bold text-slate-900 tabular-nums">
+                      {selectedFacility.occupiedSpaces}/{selectedFacility.totalCapacity} ({selectedAvail.availableSpaces} free)
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Feed Origin</span>
+                    <span className="font-semibold text-slate-900">{selectedSourceInfo.badgeLabel}</span>
+                  </div>
+                </div>
+
+                <div className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700">
+                    <span>
+                      <strong>Verified Source Update:</strong> {formatMinutesAgo(selectedAvail.minutesSinceUpdate)}{' '}
+                      ({selectedAvail.verifiedAtMs > 0 ? new Date(selectedAvail.verifiedAtMs).toLocaleTimeString() : 'Missing'})
+                    </span>
+                    <span>
+                      <strong>Last Scheduled Eval:</strong>{' '}
+                      {selectedFacility.lastEvaluatedAt
+                        ? `${new Date(selectedFacility.lastEvaluatedAt).toLocaleTimeString()} (${selectedFacility.lastEvaluationOrigin || 'persisted'})`
+                        : 'Pending first cycle'}
+                    </span>
+                  </div>
+                  <div className="text-slate-600">
+                    <strong>Status Reason:</strong> {selectedAvail.statusReason} · Entrance GPS:{' '}
+                    <span className="font-mono">
+                      {selectedFacility.entranceLat.toFixed(4)}, {selectedFacility.entranceLng.toFixed(4)}
                     </span>
                   </div>
                 </div>
@@ -387,6 +486,62 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
                     {selectedFacility.vehicleRestrictions?.join(', ') || 'All standard'}
                   </div>
                 </div>
+
+                {onUpdateFacilityPolicy && dataMode !== 'uninitialized_preview' && (
+                  <div className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3 text-xs">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">LIMITED Threshold (%)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={policyThresholdInput}
+                        onChange={(e) => setPolicyThresholdInput(Number(e.target.value) || 10)}
+                        className="w-28 px-2.5 py-1.5 border border-slate-200 rounded-lg tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Freshness Limit (min)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={120}
+                        value={policyFreshnessInput}
+                        onChange={(e) => setPolicyFreshnessInput(Number(e.target.value) || 15)}
+                        className="w-28 px-2.5 py-1.5 border border-slate-200 rounded-lg tabular-nums"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        setNotice(null);
+                        try {
+                          await onUpdateFacilityPolicy({
+                            facilityId: selectedFacility.id,
+                            limitedThresholdPct: policyThresholdInput,
+                            freshnessThresholdMin: policyFreshnessInput,
+                          });
+                          setNotice({
+                            type: 'success',
+                            text: `Saved availability thresholds for ${selectedFacility.name}.`,
+                          });
+                        } catch (err) {
+                          setNotice({
+                            type: 'error',
+                            text: err instanceof Error ? err.message : 'Failed to update facility thresholds.',
+                          });
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-lg"
+                    >
+                      Save Threshold Policy
+                    </button>
+                  </div>
+                )}
 
                 <div className="border-t border-slate-200 pt-4 space-y-3 text-xs">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

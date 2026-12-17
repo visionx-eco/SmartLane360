@@ -1,4 +1,9 @@
 import { ParkingFacility, RestrictedSegment, VerificationRecord } from '../types/smartlane';
+import {
+  computeAvailabilityState,
+  DEFAULT_FRESHNESS_LIMIT_MIN,
+  DEFAULT_LIMITED_THRESHOLD_PCT,
+} from '../lib/availabilityEngine';
 
 export const NAGPUR_DEFAULT_CENTER = { lat: 21.1458, lng: 79.0882, label: 'Zero Mile / Sitabuldi, Nagpur' };
 
@@ -15,7 +20,7 @@ export function buildNagpurDemoFacilities(ownerUid: string, ownerName: string): 
   const now = Date.now();
   const isoNow = new Date(now).toISOString();
 
-  return [
+  const baseList: ParkingFacility[] = [
     {
       id: 'demo_sitabuldi_municipal',
       name: 'Sitabuldi Central Municipal Parking Plaza (DEMO)',
@@ -461,6 +466,28 @@ export function buildNagpurDemoFacilities(ownerUid: string, ownerName: string): 
       updatedAt: isoNow,
     },
   ];
+
+  return baseList.map((fac) => {
+    const withDefaults: ParkingFacility = {
+      ...fac,
+      limitedThresholdPct: DEFAULT_LIMITED_THRESHOLD_PCT,
+      freshnessThresholdMin: DEFAULT_FRESHNESS_LIMIT_MIN,
+      lastVerifiedAt: new Date(fac.lastUpdatedMs).toISOString(),
+      lastEvaluatedAt: isoNow,
+      lastEvaluationOrigin: 'initial_seed',
+    };
+    const computed = computeAvailabilityState(
+      withDefaults,
+      DEFAULT_FRESHNESS_LIMIT_MIN,
+      now,
+      DEFAULT_LIMITED_THRESHOLD_PCT
+    );
+    return {
+      ...withDefaults,
+      evaluatedStatus: computed.state,
+      lastStatusReason: computed.statusReason,
+    };
+  });
 }
 
 export function buildNagpurRestrictedSegments(authorityUid: string): RestrictedSegment[] {

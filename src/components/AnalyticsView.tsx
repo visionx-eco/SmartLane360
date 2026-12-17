@@ -1,12 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import { BarChart3, Clock, Sparkles, TrendingUp } from 'lucide-react';
-import { DataSourceMode, ParkingCategory, ParkingFacility, Reservation } from '../types/smartlane';
-import { CATEGORY_SHORT_LABELS, computeAvailabilityState, formatMinutesAgo } from '../lib/availabilityEngine';
+import { DataSourceMode, ParkingCategory, ParkingFacility, Reservation, SchedulerLease } from '../types/smartlane';
+import {
+  CATEGORY_SHORT_LABELS,
+  computeAvailabilityState,
+  formatMinutesAgo,
+  getSourceClassification,
+} from '../lib/availabilityEngine';
 
 interface AnalyticsViewProps {
   facilities: ParkingFacility[];
   reservations: Reservation[];
   freshnessLimitMin: number;
+  defaultLimitedThresholdPct: number;
+  uiClockMs: number;
+  schedulerLease: SchedulerLease | null;
   dataMode: DataSourceMode;
 }
 
@@ -34,6 +42,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   facilities,
   reservations,
   freshnessLimitMin,
+  defaultLimitedThresholdPct,
+  uiClockMs,
+  schedulerLease,
   dataMode,
 }) => {
   const [aiInsights, setAiInsights] = useState<{ headline: string; insights: string[]; aiPowered: boolean } | null>(null);
@@ -74,9 +85,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     const totalOpenFree = Math.max(0, openApprovedCap - totalApprovedOcc);
     const overallUtilPct = openApprovedCap > 0 ? Math.round((totalApprovedOcc / openApprovedCap) * 100) : 0;
 
-    const staleList = approved
-      .map((f) => ({ f, avail: computeAvailabilityState(f, freshnessLimitMin) }))
-      .filter((x) => x.avail.isStale);
+    const evaluatedApproved = approved.map((f) => ({
+      f,
+      avail: computeAvailabilityState(f, freshnessLimitMin, uiClockMs, defaultLimitedThresholdPct),
+    }));
+    const staleList = evaluatedApproved.filter((x) => x.avail.isStale);
+    const localUiDriftCount = evaluatedApproved.filter(
+      (x) => Boolean(x.f.evaluatedStatus && x.f.evaluatedStatus !== x.avail.state)
+    ).length;
 
     const highPressure = approved
       .map((f) => ({ f, util: f.totalCapacity > 0 ? Math.round((f.occupiedSpaces / f.totalCapacity) * 100) : 0 }))
@@ -100,9 +116,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       overallUtilPct,
       byCategory,
       staleList,
+      localUiDriftCount,
       highPressure,
     };
-  }, [facilities, freshnessLimitMin]);
+  }, [facilities, freshnessLimitMin, uiClockMs, defaultLimitedThresholdPct]);
 
   const handleGenerateInsights = async () => {
     setAiLoading(true);
@@ -200,6 +217,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               {metrics.openApprovedCap} - {metrics.totalApprovedOcc} = {metrics.totalOpenFree} · {reservations.length} bookings
             </span>
           </div>
+        </div>
+
+        <div className="border-t border-slate-800 pt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+          <span>
+            <strong>120s Coordinator Sync:</strong>{' '}
+            {schedulerLease
+              ? `Cycle #${schedulerLease.cycleNumber} (${schedulerLease.status.toUpperCase()} · ${schedulerLease.holderRole})`
+              : 'Awaiting first authenticated Authority/Operator cycle'}
+          </span>
+          <span className="font-mono text-slate-400">
+            {metrics.localUiDriftCount > 0
+              ? `${metrics.localUiDriftCount} local UI evaluation(s) awaiting next 120s persisted sweep`
+              : 'Persisted & local UI statuses aligned'}
+          </span>
         </div>
       </div>
 
@@ -319,17 +350,23 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <p className="text-xs text-slate-500">All approved facilities have fresh availability readings.</p>
           ) : (
             <div className="divide-y divide-slate-200">
-              {metrics.staleList.map(({ f, avail }) => (
-                <div key={f.id} className="py-2.5 flex items-center justify-between text-xs">
-                  <div>
-                    <div className="font-semibold text-slate-900">{f.name}</div>
-                    <div className="text-slate-500">Source: {f.availabilitySource}</div>
+              {metrics.staleList.map(({ f, avail }) => {
+                const srcInfo = getSourceClassification(f.availabilitySource, f.isDemo);
+                return (
+                  <div key={f.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                    <div>
+                      <div className="font-semibold text-slate-900">{f.name}</div>
+                      <div className="text-slate-500">
+                        {srcInfo.badgeLabel} · DB status: {f.evaluatedStatus || 'UNSET'}
+                        {f.lastEvaluatedAt ? ` (checked ${new Date(f.lastEvaluatedAt).toLocaleTimeString()})` : ''}
+                      </div>
+                    </div>
+                    <span className="font-mono text-slate-700 tabular-nums shrink-0">
+                      {formatMinutesAgo(avail.minutesSinceUpdate)} (UNKNOWN)
+                    </span>
                   </div>
-                  <span className="font-mono text-slate-700 tabular-nums">
-                    {formatMinutesAgo(avail.minutesSinceUpdate)} (UNKNOWN)
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

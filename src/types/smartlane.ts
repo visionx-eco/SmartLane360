@@ -25,8 +25,40 @@ export type AvailabilitySource =
   | 'bay_sensors'
   | 'gate_counter'
   | 'owner_manual'
+  | 'authorized_integration'
   | 'driver_report'
   | 'simulated_demo';
+
+export type AvailabilityEvaluationOrigin =
+  | 'scheduled_coordinator'
+  | 'immediate_booking'
+  | 'immediate_cancellation'
+  | 'immediate_checkin'
+  | 'immediate_checkout'
+  | 'immediate_operator'
+  | 'immediate_authority'
+  | 'initial_seed';
+
+export interface SchedulerLease {
+  id: string;
+  holderUid: string;
+  holderRole: 'authority' | 'owner';
+  holderSessionId: string;
+  scope: 'network_all' | 'operator_authorized';
+  cycleNumber: number;
+  cycleIntervalSec: number;
+  acquiredAtMs: number;
+  leaseExpiresAtMs: number;
+  nextCycleAtMs: number;
+  lastCompletedAtMs?: number;
+  lastEvaluatedCount: number;
+  lastUpdatedCount: number;
+  status: 'running' | 'idle' | 'error';
+  lastError?: string;
+  cycleStartedAtServer?: unknown;
+  updatedAtServer?: unknown;
+  updatedAt: string;
+}
 
 export interface BayReading {
   bayCode: string;
@@ -96,6 +128,13 @@ export interface ParkingFacility {
   availabilitySource: AvailabilitySource;
   availabilityConfidence?: number;
   lastUpdatedMs: number;
+  lastVerifiedAt?: string;
+  lastEvaluatedAt?: string;
+  evaluatedStatus?: AvailabilityState;
+  limitedThresholdPct?: number;
+  freshnessThresholdMin?: number;
+  lastStatusReason?: string;
+  lastEvaluationOrigin?: AvailabilityEvaluationOrigin;
   approvalRef?: string;
   approvalValidUntil?: string;
   lastReservationId?: string;
@@ -226,10 +265,16 @@ export type DataSourceMode =
 
 export interface EvaluatedFacility extends ParkingFacility {
   availabilityState: AvailabilityState;
+  persistedStatus?: AvailabilityState;
+  statusDiffersFromPersisted: boolean;
   availableSpaces: number;
   isStale: boolean;
   isApprovalExpired: boolean;
   minutesSinceUpdate: number;
+  verifiedAtMs: number;
+  effectiveThresholdPct: number;
+  effectiveFreshnessMin: number;
+  statusReason: string;
   distanceKm: number;
   walkingMinutes: number;
   effectiveRateInr: number;

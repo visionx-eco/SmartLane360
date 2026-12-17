@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
-import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { Bell, LogIn, LogOut, ShieldCheck } from 'lucide-react';
 import {
   auth,
@@ -17,6 +17,7 @@ import {
   authorityVerifyFacility,
   bookReservationAtomic,
   cancelReservationAtomic,
+  checkoutReservationAtomic,
   createRestrictedSegment,
   DEMO_OPERATOR_NAME,
   DEMO_OPERATOR_UID,
@@ -30,6 +31,7 @@ import {
   seedNagpurDemoNetwork,
   SeedNetworkResult,
   submitComplaint,
+  updateFacilityAvailabilityPolicy,
   updateOwnerOccupancy,
   updateUserProfile,
   validateQrPassAtomic,
@@ -47,11 +49,23 @@ import {
   ParkingFacility,
   Reservation,
   RestrictedSegment,
+  SchedulerLease,
   UserProfile,
   Vehicle,
   VerificationRecord,
 } from './types/smartlane';
-import { DEFAULT_FRESHNESS_LIMIT_MIN } from './lib/availabilityEngine';
+import {
+  DEFAULT_FRESHNESS_LIMIT_MIN,
+  DEFAULT_LIMITED_THRESHOLD_PCT,
+  EVALUATION_INTERVAL_MS,
+} from './lib/availabilityEngine';
+import {
+  filterAuthorizedFacilitiesForCoordinator,
+  releaseSchedulerLease,
+  runScheduledAvailabilityCycle,
+  SCHEDULER_LOCK_COLLECTION,
+  SCHEDULER_LOCK_DOC_ID,
+} from './lib/availabilityCoordinator';
 import { LandingSection } from './components/LandingSection';
 import { DriverDiscoveryView } from './components/DriverDiscoveryView';
 import { RoadsideIntelligenceView } from './components/RoadsideIntelligenceView';
@@ -126,6 +140,18 @@ export default function App() {
   const [managedUsers, setManagedUsers] = useState<UserProfile[]>([]);
 
   const [freshnessLimitMin, setFreshnessLimitMin] = useState<number>(DEFAULT_FRESHNESS_LIMIT_MIN);
+  const [defaultLimitedThresholdPct, setDefaultLimitedThresholdPct] = useState<number>(DEFAULT_LIMITED_THRESHOLD_PCT);
+  const [uiClockMs, setUiClockMs] = useState<number>(() => Date.now());
+  const [schedulerLease, setSchedulerLease] = useState<SchedulerLease | null>(null);
+  const [leaseLoaded, setLeaseLoaded] = useState(false);
+
+  const coordinatorSessionIdRef = useRef<string>(
+    `tab_${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 12) : Math.random().toString(36).slice(2, 12)}`
+  );
+  const coordinatorTimerRef = useRef<number | null>(null);
+  const coordinatorAbortRef = useRef<AbortController | null>(null);
+  const isRunningCycleRef = useRef(false);
+
   const [activeQrReservation, setActiveQrReservation] = useState<Reservation | null>(null);
   const [activeNavSession, setActiveNavSession] = useState<{
     reservation: Reservation;
@@ -243,6 +269,8 @@ export default function App() {
       setNotifications([]);
       setAuditLogs([]);
       setManagedUsers([]);
+      setSchedulerLease(null);
+      setLeaseLoaded(false);
       return;
     }
 
@@ -393,6 +421,20 @@ export default function App() {
       )
     );
 
+    unsubs.push(
+      onSnapshot(
+        doc(db, SCHEDULER_LOCK_COLLECTION, SCHEDULER_LOCK_DOC_ID),
+        (snap) => {
+          setSchedulerLease(snap.exists() ? (snap.data() as SchedulerLease) : null);
+          setLeaseLoaded(true);
+        },
+        (err) => {
+          console.warn('Scheduler lease listener unavailable:', err);
+          setLeaseLoaded(true);
+        }
+      )
+    );
+
     return () => {
       unsubs.forEach((fn) => fn());
     };
@@ -504,6 +546,145 @@ export default function App() {
     .reduce((s, f) => s + f.totalCapacity, 0);
   const unreadNotifCount = notifications.filter((n) => !n.read).length;
 
+  const dbFacilitiesRef = useRef<ParkingFacility[]>(dbFacilities);
+  dbFacilitiesRef.current = dbFacilities;
+  const policyRef = useRef({ freshnessLimitMin, defaultLimitedThresholdPct });
+  policyRef.current = { freshnessLimitMin, defaultLimitedThresholdPct };
+
+  // Local 15s freshness UI tick (re-evaluates stale UNKNOWN status cleanly across all 4 portals without writing to Firestore)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setUiClockMs(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Single unified 120s lease-locked coordinator (active ONLY for authenticated Authority & Facility Operator sessions on live DB)
+  useEffect(() => {
+    const clearCoordinatorTimer = () => {
+      if (coordinatorTimerRef.current !== null) {
+        window.clearTimeout(coordinatorTimerRef.current);
+        coordinatorTimerRef.current = null;
+      }
+    };
+
+    if (
+      !authReady ||
+      !firebaseUser ||
+      !userProfile ||
+      !leaseLoaded ||
+      isDemoPreviewOnly ||
+      (userProfile.role !== 'authority' && userProfile.role !== 'owner')
+    ) {
+      clearCoordinatorTimer();
+      coordinatorAbortRef.current?.abort();
+      coordinatorAbortRef.current = null;
+      return;
+    }
+
+    const uid = firebaseUser.uid;
+    const role = userProfile.role;
+    let disposed = false;
+
+    const scheduleNextRun = (delayMs: number) => {
+      clearCoordinatorTimer();
+      if (disposed) return;
+      const clampedDelay = Math.max(250, delayMs);
+      coordinatorTimerRef.current = window.setTimeout(() => {
+        void attemptCoordinatorCycle();
+      }, clampedDelay);
+    };
+
+    const computeWaitMs = (lease: SchedulerLease | null): number => {
+      const now = Date.now();
+      const jitter = 200 + Math.floor(Math.random() * 450);
+      if (!lease) return 400 + jitter;
+      if (lease.status === 'running') {
+        const exp = lease.leaseExpiresAtMs || lease.acquiredAtMs + 25_000;
+        return Math.max(500, exp - now) + jitter;
+      }
+      const nextAt = lease.nextCycleAtMs || lease.acquiredAtMs + EVALUATION_INTERVAL_MS;
+      return Math.max(0, nextAt - now) + jitter;
+    };
+
+    const attemptCoordinatorCycle = async () => {
+      if (disposed) return;
+      if (isRunningCycleRef.current) {
+        scheduleNextRun(10_000);
+        return;
+      }
+
+      const liveAuthorized = filterAuthorizedFacilitiesForCoordinator(
+        dbFacilitiesRef.current,
+        uid,
+        role
+      );
+      if (liveAuthorized.length === 0) {
+        scheduleNextRun(15_000);
+        return;
+      }
+
+      isRunningCycleRef.current = true;
+      const abortController = new AbortController();
+      coordinatorAbortRef.current = abortController;
+
+      try {
+        const { freshnessLimitMin: freshMin, defaultLimitedThresholdPct: threshPct } =
+          policyRef.current;
+        const report = await runScheduledAvailabilityCycle({
+          uid,
+          role,
+          sessionId: coordinatorSessionIdRef.current,
+          facilities: dbFacilitiesRef.current,
+          policyFreshnessMin: freshMin,
+          policyLimitedThresholdPct: threshPct,
+          abortSignal: abortController.signal,
+        });
+
+        if (!disposed) {
+          if (report.reason === 'active_execution') {
+            scheduleNextRun(8_000);
+          } else if (report.reason === 'cooldown_active') {
+            scheduleNextRun(computeWaitMs(schedulerLease));
+          } else if (!report.acquired && report.error) {
+            scheduleNextRun(20_000);
+          } else {
+            scheduleNextRun(EVALUATION_INTERVAL_MS + 350);
+          }
+        }
+      } finally {
+        isRunningCycleRef.current = false;
+        if (coordinatorAbortRef.current === abortController) {
+          coordinatorAbortRef.current = null;
+        }
+      }
+    };
+
+    scheduleNextRun(computeWaitMs(schedulerLease));
+
+    const handlePageHide = () => {
+      coordinatorAbortRef.current?.abort();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('pagehide', handlePageHide);
+      clearCoordinatorTimer();
+      coordinatorAbortRef.current?.abort();
+    };
+  }, [
+    authReady,
+    firebaseUser?.uid,
+    userProfile?.role,
+    leaseLoaded,
+    isDemoPreviewOnly,
+    schedulerLease?.cycleNumber,
+    schedulerLease?.status,
+    schedulerLease?.nextCycleAtMs,
+    schedulerLease?.leaseExpiresAtMs,
+  ]);
+
   const handleSignIn = async () => {
     try {
       setAuthError(null);
@@ -530,6 +711,25 @@ export default function App() {
   const handleSignOut = async () => {
     setActiveNavSession(null);
     setActiveQrReservation(null);
+    if (coordinatorTimerRef.current !== null) {
+      window.clearTimeout(coordinatorTimerRef.current);
+      coordinatorTimerRef.current = null;
+    }
+    coordinatorAbortRef.current?.abort();
+    coordinatorAbortRef.current = null;
+    if (
+      firebaseUser &&
+      userProfile &&
+      (userProfile.role === 'authority' || userProfile.role === 'owner')
+    ) {
+      await releaseSchedulerLease({
+        uid: firebaseUser.uid,
+        sessionId: coordinatorSessionIdRef.current,
+        evaluatedCount: 0,
+        updatedCount: 0,
+        errorMessage: 'Coordinator signed out cleanly',
+      });
+    }
     await signOut(auth);
   };
 
@@ -768,6 +968,8 @@ export default function App() {
             vehicles={vehicles}
             userProfile={userProfile}
             freshnessLimitMin={freshnessLimitMin}
+            defaultLimitedThresholdPct={defaultLimitedThresholdPct}
+            uiClockMs={uiClockMs}
             isDemoPreviewOnly={isDemoPreviewOnly}
             onRequireAuth={handleSignIn}
             onBookReservation={async (params) => {
@@ -801,6 +1003,8 @@ export default function App() {
             facilities={effectiveFacilities}
             restrictedSegments={effectiveRestrictedSegments}
             freshnessLimitMin={freshnessLimitMin}
+            defaultLimitedThresholdPct={defaultLimitedThresholdPct}
+            uiClockMs={uiClockMs}
             onJumpToBooking={() => setSection('discover')}
           />
         )}
@@ -812,6 +1016,9 @@ export default function App() {
             reservations={ownerReservations}
             occupancyLogs={occupancyLogs}
             freshnessLimitMin={freshnessLimitMin}
+            defaultLimitedThresholdPct={defaultLimitedThresholdPct}
+            uiClockMs={uiClockMs}
+            schedulerLease={schedulerLease}
             onRequireAuth={handleSignIn}
             onRegisterFacility={async ({ payload, submitImmediately }) => {
               if (!firebaseUser || !userProfile) throw new Error('Sign in required.');
@@ -830,6 +1037,14 @@ export default function App() {
                 actorName: userProfile.name,
               });
             }}
+            onUpdateFacilityPolicy={async (params) => {
+              if (!firebaseUser || !userProfile) throw new Error('Sign in required.');
+              await updateFacilityAvailabilityPolicy({
+                ...params,
+                actorUid: firebaseUser.uid,
+                actorRole: userProfile.role === 'authority' ? 'authority' : 'owner',
+              });
+            }}
             onValidateQr={async (qrToken) => {
               if (!firebaseUser || !userProfile) throw new Error('Sign in required.');
               return validateQrPassAtomic({
@@ -837,6 +1052,15 @@ export default function App() {
                 validatorUid: firebaseUser.uid,
                 isAuthorityUser: userProfile.role === 'authority',
                 authorizedFacilityIds: delegatedFacilityIds,
+              });
+            }}
+            onCheckoutReservation={async (res) => {
+              if (!firebaseUser || !userProfile) throw new Error('Sign in required.');
+              return checkoutReservationAtomic({
+                reservation: res,
+                actorUid: firebaseUser.uid,
+                actorRole: userProfile.role === 'authority' ? 'authority' : 'owner',
+                actorName: userProfile.name,
               });
             }}
           />
@@ -852,6 +1076,10 @@ export default function App() {
             auditLogs={auditLogs}
             managedUsers={managedUsers}
             dataMode={dataMode}
+            freshnessLimitMin={freshnessLimitMin}
+            defaultLimitedThresholdPct={defaultLimitedThresholdPct}
+            uiClockMs={uiClockMs}
+            schedulerLease={schedulerLease}
             onSeedDemoNetwork={handleSeedDemo}
             onAssignUserRole={async (targetUid, nextRole) => {
               if (!firebaseUser) throw new Error('Authority sign-in required.');
@@ -863,6 +1091,14 @@ export default function App() {
                 targetOperatorUid,
                 grantAccess,
                 actorUid: firebaseUser.uid,
+              });
+            }}
+            onUpdateFacilityPolicy={async (params) => {
+              if (!firebaseUser) throw new Error('Authority sign-in required.');
+              await updateFacilityAvailabilityPolicy({
+                ...params,
+                actorUid: firebaseUser.uid,
+                actorRole: 'authority',
               });
             }}
             onVerifyFacility={async (params) => {
@@ -891,6 +1127,9 @@ export default function App() {
               new Map([...driverReservations, ...ownerReservations].map((r) => [r.id, r])).values()
             )}
             freshnessLimitMin={freshnessLimitMin}
+            defaultLimitedThresholdPct={defaultLimitedThresholdPct}
+            uiClockMs={uiClockMs}
+            schedulerLease={schedulerLease}
             dataMode={dataMode}
           />
         )}
@@ -900,7 +1139,9 @@ export default function App() {
             userProfile={userProfile}
             notifications={notifications}
             freshnessLimitMin={freshnessLimitMin}
+            defaultLimitedThresholdPct={defaultLimitedThresholdPct}
             onChangeFreshnessLimit={setFreshnessLimitMin}
+            onChangeDefaultLimitedThresholdPct={setDefaultLimitedThresholdPct}
             onMarkNotificationRead={markNotificationRead}
             onUpdateProfile={async (updates) => {
               if (!firebaseUser) return;

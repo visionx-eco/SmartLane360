@@ -26,15 +26,50 @@ export const CATEGORY_SHORT_LABELS: Record<ParkingCategory, string> = {
 };
 
 export const SOURCE_LABELS: Record<AvailabilitySource, string> = {
-  cctv_cv: 'Authorized CCTV / CV (Simulated Demo)',
-  bay_sensors: 'Bay Occupancy Sensors (Simulated Demo)',
+  cctv_cv: 'Authorized CCTV / CV Integration',
+  bay_sensors: 'Authorized Bay Sensors',
   gate_counter: 'Gate Entry/Exit Counter',
-  owner_manual: 'Operator Live Update',
+  owner_manual: 'Operator Manual Update',
+  authorized_integration: 'Authorized Occupancy API Integration',
   driver_report: 'Driver Supporting Signal',
   simulated_demo: 'Demo Telemetry Feed (Simulated)',
 };
 
+export const EVALUATION_INTERVAL_MS = 120_000;
+export const LEASE_EXECUTION_TTL_MS = 25_000;
 export const DEFAULT_FRESHNESS_LIMIT_MIN = 15;
+export const DEFAULT_LIMITED_THRESHOLD_PCT = 10;
+
+export function getSourceClassification(
+  source: AvailabilitySource,
+  isDemo: boolean
+): {
+  kind: 'simulated_demo' | 'operator_reported' | 'sensor_telemetry' | 'driver_signal';
+  badgeLabel: string;
+} {
+  if (isDemo || source === 'simulated_demo') {
+    return {
+      kind: 'simulated_demo',
+      badgeLabel: `Simulated Demo (${SOURCE_LABELS[source]})`,
+    };
+  }
+  if (source === 'owner_manual') {
+    return {
+      kind: 'operator_reported',
+      badgeLabel: 'Operator Reported',
+    };
+  }
+  if (source === 'driver_report') {
+    return {
+      kind: 'driver_signal',
+      badgeLabel: 'Driver Signal (Unverified)',
+    };
+  }
+  return {
+    kind: 'sensor_telemetry',
+    badgeLabel: SOURCE_LABELS[source],
+  };
+}
 
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371;
@@ -83,71 +118,187 @@ export function isWithinOperatingHours(
   if (closeMin >= openMin) {
     return arrivalMin >= openMin && arrivalMin <= closeMin;
   }
-  // Overnight window (e.g. 20:00 - 06:00)
   return arrivalMin >= openMin || arrivalMin <= closeMin;
 }
 
-export function computeAvailabilityState(
+export function getFacilityVerifiedAtMs(facility: ParkingFacility): number {
+  if (facility.lastVerifiedAt) {
+    const parsed = Date.parse(facility.lastVerifiedAt);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return Number.isFinite(facility.lastUpdatedMs) ? facility.lastUpdatedMs : 0;
+}
+
+export function getEffectiveLimitedThresholdPct(
   facility: ParkingFacility,
-  freshnessLimitMin: number = DEFAULT_FRESHNESS_LIMIT_MIN,
-  nowMs: number = Date.now()
-): {
+  policyThresholdPct: number = DEFAULT_LIMITED_THRESHOLD_PCT
+): number {
+  const raw =
+    typeof facility.limitedThresholdPct === 'number' && Number.isFinite(facility.limitedThresholdPct)
+      ? facility.limitedThresholdPct
+      : policyThresholdPct;
+  return Math.min(50, Math.max(1, Math.round(raw)));
+}
+
+export function getEffectiveFreshnessMin(
+  facility: ParkingFacility,
+  policyFreshnessMin: number = DEFAULT_FRESHNESS_LIMIT_MIN
+): number {
+  const raw =
+    typeof facility.freshnessThresholdMin === 'number' && Number.isFinite(facility.freshnessThresholdMin)
+      ? facility.freshnessThresholdMin
+      : policyFreshnessMin;
+  return Math.min(120, Math.max(1, Math.round(raw)));
+}
+
+export interface ComputedAvailabilityResult {
   state: AvailabilityState;
   availableSpaces: number;
   isStale: boolean;
   minutesSinceUpdate: number;
-} {
-  const safeCap = Math.max(1, facility.totalCapacity);
-  const safeOcc = Math.min(Math.max(0, facility.occupiedSpaces), safeCap);
+  verifiedAtMs: number;
+  effectiveThresholdPct: number;
+  effectiveFreshnessMin: number;
+  statusReason: string;
+}
 
-  if (facility.isClosed) {
+/**
+ * Core deterministic availability evaluator.
+ * Strict evaluation priority: CLOSED > UNKNOWN > FULL > LIMITED > FREE.
+ */
+export function computeAvailabilityState(
+  facility: ParkingFacility,
+  freshnessLimitMin: number = DEFAULT_FRESHNESS_LIMIT_MIN,
+  nowMs: number = Date.now(),
+  defaultLimitedThresholdPct: number = DEFAULT_LIMITED_THRESHOLD_PCT
+): ComputedAvailabilityResult {
+  const effectiveFreshnessMin = getEffectiveFreshnessMin(facility, freshnessLimitMin);
+  const effectiveThresholdPct = getEffectiveLimitedThresholdPct(facility, defaultLimitedThresholdPct);
+  const verifiedAtMs = getFacilityVerifiedAtMs(facility);
+  const minutesSinceUpdate =
+    verifiedAtMs > 0 ? Math.max(0, Math.round((nowMs - verifiedAtMs) / 60000)) : 9999;
+
+  // Priority 1: CLOSED (operator gate closure or authority suspension/rejection)
+  if (
+    facility.isClosed ||
+    facility.legalStatus === 'suspended' ||
+    facility.legalStatus === 'rejected'
+  ) {
     return {
       state: 'CLOSED',
       availableSpaces: 0,
       isStale: false,
-      minutesSinceUpdate: Math.max(0, Math.round((nowMs - facility.lastUpdatedMs) / 60000)),
+      minutesSinceUpdate,
+      verifiedAtMs,
+      effectiveThresholdPct,
+      effectiveFreshnessMin,
+      statusReason:
+        facility.legalStatus === 'suspended'
+          ? 'Facility suspended by Authority'
+          : facility.legalStatus === 'rejected'
+          ? 'Facility authorization rejected'
+          : 'Gate closed by operator or authority',
     };
   }
 
-  const minutesSinceUpdate = Math.max(0, Math.round((nowMs - facility.lastUpdatedMs) / 60000));
-  const isStale = minutesSinceUpdate > freshnessLimitMin;
+  // Validate occupancy integrity before trusting counts
+  const hasInvalidCounts =
+    !Number.isFinite(facility.totalCapacity) ||
+    facility.totalCapacity < 1 ||
+    !Number.isFinite(facility.occupiedSpaces) ||
+    facility.occupiedSpaces < 0 ||
+    facility.occupiedSpaces > facility.totalCapacity;
 
-  // Critical SmartLane invariant: Stale or uncertain data MUST NEVER display as FREE
-  if (isStale || (facility.availabilityConfidence !== undefined && facility.availabilityConfidence < 50)) {
+  const hasInvalidTimestamp = !Number.isFinite(verifiedAtMs) || verifiedAtMs <= 0;
+  const lowConfidence =
+    facility.availabilityConfidence !== undefined &&
+    (!Number.isFinite(facility.availabilityConfidence) || facility.availabilityConfidence < 50);
+  const isStale = hasInvalidTimestamp || minutesSinceUpdate > effectiveFreshnessMin;
+
+  // Priority 2: UNKNOWN (stale, missing, low-confidence, or contradictory telemetry; never shown as FREE)
+  if (hasInvalidCounts || hasInvalidTimestamp || lowConfidence || isStale) {
+    const reason = hasInvalidCounts
+      ? 'Contradictory or invalid occupancy reading'
+      : lowConfidence
+      ? `Low source confidence (${facility.availabilityConfidence ?? 0}%)`
+      : `Stale feed (${minutesSinceUpdate}m > ${effectiveFreshnessMin}m freshness threshold)`;
+
     return {
       state: 'UNKNOWN',
-      availableSpaces: Math.max(0, safeCap - safeOcc),
+      availableSpaces: 0,
       isStale: true,
       minutesSinceUpdate,
+      verifiedAtMs,
+      effectiveThresholdPct,
+      effectiveFreshnessMin,
+      statusReason: reason,
     };
   }
 
+  const safeCap = Math.max(1, facility.totalCapacity);
+  const safeOcc = Math.min(Math.max(0, facility.occupiedSpaces), safeCap);
   const rawAvailable = Math.max(0, safeCap - safeOcc);
+
+  // Priority 3: FULL
   if (facility.temporaryFull || rawAvailable === 0) {
     return {
       state: 'FULL',
       availableSpaces: 0,
       isStale: false,
       minutesSinceUpdate,
+      verifiedAtMs,
+      effectiveThresholdPct,
+      effectiveFreshnessMin,
+      statusReason: facility.temporaryFull
+        ? 'Marked temporary full by operator'
+        : 'All bays occupied (0 available)',
     };
   }
 
-  const ratio = rawAvailable / safeCap;
-  if (rawAvailable <= 5 || ratio <= 0.15) {
+  // Priority 4: LIMITED (at or below configurable threshold %, e.g. 10% default)
+  const ratioPct = (rawAvailable / safeCap) * 100;
+  if (ratioPct <= effectiveThresholdPct) {
     return {
       state: 'LIMITED',
       availableSpaces: rawAvailable,
       isStale: false,
       minutesSinceUpdate,
+      verifiedAtMs,
+      effectiveThresholdPct,
+      effectiveFreshnessMin,
+      statusReason: `${rawAvailable} of ${safeCap} bays free (${ratioPct.toFixed(1)}% <= ${effectiveThresholdPct}% threshold)`,
     };
   }
 
+  // Priority 5: FREE
   return {
     state: 'FREE',
     availableSpaces: rawAvailable,
     isStale: false,
     minutesSinceUpdate,
+    verifiedAtMs,
+    effectiveThresholdPct,
+    effectiveFreshnessMin,
+    statusReason: `${rawAvailable} of ${safeCap} bays free (${ratioPct.toFixed(1)}% > ${effectiveThresholdPct}% threshold)`,
   };
+}
+
+export function hasMeaningfulEvaluationChange(
+  facility: ParkingFacility,
+  computed: ComputedAvailabilityResult
+): boolean {
+  if (!facility.evaluatedStatus || !facility.lastEvaluatedAt) {
+    return true;
+  }
+  if (facility.evaluatedStatus !== computed.state) {
+    return true;
+  }
+  if ((facility.lastStatusReason || '') !== computed.statusReason) {
+    return true;
+  }
+  return false;
 }
 
 export function evaluateFacilityForDriver(
@@ -156,11 +307,22 @@ export function evaluateFacilityForDriver(
   userLng: number,
   vehicleType: VehicleType = 'car',
   freshnessLimitMin: number = DEFAULT_FRESHNESS_LIMIT_MIN,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  defaultLimitedThresholdPct: number = DEFAULT_LIMITED_THRESHOLD_PCT
 ): EvaluatedFacility {
-  const avail = computeAvailabilityState(facility, freshnessLimitMin, nowMs);
+  const avail = computeAvailabilityState(
+    facility,
+    freshnessLimitMin,
+    nowMs,
+    defaultLimitedThresholdPct
+  );
   const approvalExpired = isApprovalExpired(facility.approvalValidUntil, nowMs);
-  const distanceKm = haversineKm(userLat, userLng, facility.entranceLat || facility.lat, facility.entranceLng || facility.lng);
+  const distanceKm = haversineKm(
+    userLat,
+    userLng,
+    facility.entranceLat || facility.lat,
+    facility.entranceLng || facility.lng
+  );
   const walkingMinutes = Math.max(1, Math.round((distanceKm * 1000) / 75));
 
   const restrictions = facility.vehicleRestrictions ?? ['two_wheeler', 'car', 'other'];
@@ -171,7 +333,6 @@ export function evaluateFacilityForDriver(
       ? facility.twoWheelerRateInr ?? Math.round((facility.hourlyRateInr ?? 20) * 0.5)
       : facility.hourlyRateInr ?? 30;
 
-  // Deterministic ranking: hard eligibility gate first
   let score = 0;
   let reason = 'Verified legal facility';
 
@@ -192,7 +353,7 @@ export function evaluateFacilityForDriver(
     reason = 'Currently at full capacity';
   } else if (avail.state === 'UNKNOWN') {
     score = 10 - distanceKm * 3;
-    reason = 'Nearby verified option, but availability is currently unknown (stale feed)';
+    reason = `Nearby verified option, but availability is currently unknown (${avail.statusReason})`;
   } else {
     const distanceScore = Math.max(0, 45 - distanceKm * 10);
     const availabilityBonus = avail.state === 'FREE' ? 25 : 12;
@@ -216,10 +377,18 @@ export function evaluateFacilityForDriver(
   return {
     ...facility,
     availabilityState: avail.state,
+    persistedStatus: facility.evaluatedStatus,
+    statusDiffersFromPersisted: Boolean(
+      facility.evaluatedStatus && facility.evaluatedStatus !== avail.state
+    ),
     availableSpaces: avail.availableSpaces,
     isStale: avail.isStale,
     isApprovalExpired: approvalExpired,
     minutesSinceUpdate: avail.minutesSinceUpdate,
+    verifiedAtMs: avail.verifiedAtMs,
+    effectiveThresholdPct: avail.effectiveThresholdPct,
+    effectiveFreshnessMin: avail.effectiveFreshnessMin,
+    statusReason: avail.statusReason,
     distanceKm: Number(distanceKm.toFixed(2)),
     walkingMinutes,
     effectiveRateInr,

@@ -15,10 +15,19 @@ import {
   ParkingCategory,
   ParkingFacility,
   Reservation,
+  SchedulerLease,
   UserProfile,
   VehicleType,
 } from '../types/smartlane';
-import { CATEGORY_LABELS, computeAvailabilityState, SOURCE_LABELS } from '../lib/availabilityEngine';
+import {
+  CATEGORY_LABELS,
+  computeAvailabilityState,
+  DEFAULT_FRESHNESS_LIMIT_MIN,
+  DEFAULT_LIMITED_THRESHOLD_PCT,
+  formatMinutesAgo,
+  getSourceClassification,
+  SOURCE_LABELS,
+} from '../lib/availabilityEngine';
 
 interface OwnerPortalViewProps {
   userProfile: UserProfile | null;
@@ -26,6 +35,9 @@ interface OwnerPortalViewProps {
   reservations: Reservation[];
   occupancyLogs: OccupancyLog[];
   freshnessLimitMin: number;
+  defaultLimitedThresholdPct: number;
+  uiClockMs: number;
+  schedulerLease: SchedulerLease | null;
   onRequireAuth: () => void;
   onRegisterFacility: (params: {
     payload: Omit<
@@ -40,8 +52,14 @@ interface OwnerPortalViewProps {
     exactCount?: number;
     source: AvailabilitySource;
     note?: string;
-  }) => Promise<{ previousCount: number; newCount: number }>;
+  }) => Promise<{ previousCount: number; newCount: number; evaluatedStatus?: string }>;
+  onUpdateFacilityPolicy: (params: {
+    facilityId: string;
+    limitedThresholdPct: number;
+    freshnessThresholdMin: number;
+  }) => Promise<void>;
   onValidateQr: (qrToken: string) => Promise<{ reservation: Reservation; message: string }>;
+  onCheckoutReservation: (reservation: Reservation) => Promise<{ previousCount: number; newCount: number }>;
 }
 
 export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
@@ -50,14 +68,21 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
   reservations,
   occupancyLogs,
   freshnessLimitMin,
+  defaultLimitedThresholdPct,
+  uiClockMs,
+  schedulerLease,
   onRequireAuth,
   onRegisterFacility,
   onUpdateOccupancy,
+  onUpdateFacilityPolicy,
   onValidateQr,
+  onCheckoutReservation,
 }) => {
   const [tab, setTab] = useState<'operations' | 'register' | 'qr_gate' | 'logs'>('operations');
   const [selectedFacilityId, setSelectedFacilityId] = useState<string>('');
   const [recountValue, setRecountValue] = useState<string>('');
+  const [policyThresholdInput, setPolicyThresholdInput] = useState<string>('');
+  const [policyFreshnessInput, setPolicyFreshnessInput] = useState<string>('');
   const [occSource, setOccSource] = useState<AvailabilitySource>('owner_manual');
   const [occNote, setOccNote] = useState('');
   const [qrInput, setQrInput] = useState('');
@@ -286,8 +311,16 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
             <p className="text-xs text-emerald-400 font-medium">Owner / Operator Console</p>
             <h2 className="text-2xl font-bold mt-0.5">{userProfile.name}</h2>
           </div>
-          <div className="text-xs text-slate-400">
-            Revenue tracking: Not shown (no real payment gateway connected)
+          <div className="text-xs text-slate-400 text-right">
+            <div>
+              120s Coordinator Lease:{' '}
+              <strong className="text-slate-200">
+                {schedulerLease
+                  ? `Cycle #${schedulerLease.cycleNumber} (${schedulerLease.status})`
+                  : 'Standby'}
+              </strong>
+            </div>
+            <div>Revenue tracking: Not shown (no real payment gateway connected)</div>
           </div>
         </div>
 
@@ -376,13 +409,23 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
             ) : (
               <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
                 {myFacilities.map((f) => {
-                  const avail = computeAvailabilityState(f, freshnessLimitMin);
+                  const avail = computeAvailabilityState(
+                    f,
+                    freshnessLimitMin,
+                    uiClockMs,
+                    defaultLimitedThresholdPct
+                  );
                   const isDirectOwner = f.ownerId === userProfile.uid;
+                  const localOverride = Boolean(f.evaluatedStatus && f.evaluatedStatus !== avail.state);
                   return (
                     <button
                       key={f.id}
                       type="button"
-                      onClick={() => setSelectedFacilityId(f.id)}
+                      onClick={() => {
+                        setSelectedFacilityId(f.id);
+                        setPolicyThresholdInput(String(f.limitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT));
+                        setPolicyFreshnessInput(String(f.freshnessThresholdMin ?? DEFAULT_FRESHNESS_LIMIT_MIN));
+                      }}
                       className={`w-full text-left p-3.5 rounded-xl border transition-colors ${
                         activeFacility?.id === f.id
                           ? 'border-emerald-600 bg-emerald-50/40'
@@ -399,6 +442,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                         <span>{CATEGORY_LABELS[f.category]}</span>
                         <span>
                           {f.occupiedSpaces}/{f.totalCapacity} ({avail.state})
+                          {localOverride ? ' · Local Override' : ''}
                         </span>
                       </div>
                       <div className="mt-1.5 text-[11px]">
@@ -421,6 +465,18 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
 
           <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             {activeFacility ? (
+              (() => {
+                const activeAvail = computeAvailabilityState(
+                  activeFacility,
+                  freshnessLimitMin,
+                  uiClockMs,
+                  defaultLimitedThresholdPct
+                );
+                const srcInfo = getSourceClassification(
+                  activeFacility.availabilitySource,
+                  activeFacility.isDemo
+                );
+                return (
               <>
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
                   <div>
@@ -439,9 +495,16 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                     <h3 className="text-lg font-bold text-slate-900 mt-0.5">{activeFacility.name}</h3>
                     <p className="text-xs text-slate-600 mt-0.5">
                       Legal Status: <strong className="uppercase">{activeFacility.legalStatus}</strong> ·{' '}
-                      {activeFacility.legalStatus !== 'approved'
-                        ? 'Hidden from Driver Discovery until Authority approves'
-                        : 'Live in Driver Discovery'}
+                      Evaluated: <strong>{activeAvail.state}</strong> ({activeAvail.statusReason})
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                      Source: {srcInfo.badgeLabel} · Verified {formatMinutesAgo(activeAvail.minutesSinceUpdate)}
+                      {activeFacility.lastEvaluatedAt
+                        ? ` · Last persisted eval ${new Date(activeFacility.lastEvaluatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                        : ''}
+                      {activeFacility.evaluatedStatus && activeFacility.evaluatedStatus !== activeAvail.state
+                        ? ` (Persisted ${activeFacility.evaluatedStatus} -> Local UI ${activeAvail.state})`
+                        : ''}
                     </p>
                   </div>
                   <div className="text-right tabular-nums">
@@ -463,6 +526,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                     >
                       <option value="owner_manual">{SOURCE_LABELS.owner_manual}</option>
                       <option value="gate_counter">{SOURCE_LABELS.gate_counter}</option>
+                      <option value="authorized_integration">{SOURCE_LABELS.authorized_integration}</option>
                       <option value="cctv_cv">{SOURCE_LABELS.cctv_cv}</option>
                       <option value="bay_sensors">{SOURCE_LABELS.bay_sensors}</option>
                     </select>
@@ -548,13 +612,92 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                   </button>
                 </div>
 
+                {/* Configurable LIMITED % & Freshness Policy */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end border-t border-slate-200 pt-4 text-xs">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      LIMITED Threshold % (1-50)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={
+                        policyThresholdInput !== ''
+                          ? policyThresholdInput
+                          : String(activeFacility.limitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT)
+                      }
+                      onChange={(e) => setPolicyThresholdInput(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Freshness Limit Min (1-120)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      value={
+                        policyFreshnessInput !== ''
+                          ? policyFreshnessInput
+                          : String(activeFacility.freshnessThresholdMin ?? DEFAULT_FRESHNESS_LIMIT_MIN)
+                      }
+                      onChange={(e) => setPolicyFreshnessInput(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setNotice(null);
+                      try {
+                        const pct = Number(
+                          policyThresholdInput !== ''
+                            ? policyThresholdInput
+                            : activeFacility.limitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT
+                        );
+                        const mins = Number(
+                          policyFreshnessInput !== ''
+                            ? policyFreshnessInput
+                            : activeFacility.freshnessThresholdMin ?? DEFAULT_FRESHNESS_LIMIT_MIN
+                        );
+                        await onUpdateFacilityPolicy({
+                          facilityId: activeFacility.id,
+                          limitedThresholdPct: pct,
+                          freshnessThresholdMin: mins,
+                        });
+                        setNotice({
+                          type: 'success',
+                          text: `Updated availability policy (${pct}% LIMITED threshold, ${mins}m freshness) for ${activeFacility.name}.`,
+                        });
+                      } catch (err) {
+                        setNotice({
+                          type: 'error',
+                          text: err instanceof Error ? err.message : 'Policy update failed.',
+                        });
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg disabled:opacity-40"
+                  >
+                    Save Policy
+                  </button>
+                </div>
+
                 <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-600 flex items-start gap-2">
                   <Camera className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
                   <span>
-                    Computer Vision / CCTV pipeline note: Python/YOLO live camera feeds are not attached in this browser runtime; selecting CCTV/CV or Bay Sensors records simulated/manual operator telemetry.
+                    External sensor / CCTV / webhook hardware is not connected in browser runtime; demo facility feeds remain labeled as simulated demo telemetry.
                   </span>
                 </div>
               </>
+                );
+              })()
             ) : (
               <p className="text-sm text-slate-500">Select or register a facility to manage live occupancy.</p>
             )}
@@ -872,6 +1015,33 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                           className="text-emerald-700 font-semibold hover:underline"
                         >
                           Load Token
+                        </button>
+                      )}
+                      {r.status === 'checked_in' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setNotice(null);
+                            try {
+                              const out = await onCheckoutReservation(r);
+                              setNotice({
+                                type: 'success',
+                                text: `Checked out ${r.vehiclePlate}: occupied ${out.previousCount} -> ${out.newCount}.`,
+                              });
+                            } catch (err) {
+                              setNotice({
+                                type: 'error',
+                                text: err instanceof Error ? err.message : 'Checkout failed.',
+                              });
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-md disabled:opacity-40"
+                        >
+                          Check Out
                         </button>
                       )}
                     </div>

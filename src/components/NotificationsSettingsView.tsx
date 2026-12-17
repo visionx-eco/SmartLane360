@@ -6,7 +6,9 @@ interface NotificationsSettingsViewProps {
   userProfile: UserProfile | null;
   notifications: AppNotification[];
   freshnessLimitMin: number;
+  defaultLimitedThresholdPct: number;
   onChangeFreshnessLimit: (mins: number) => void;
+  onChangeDefaultLimitedThresholdPct: (pct: number) => void;
   onMarkNotificationRead: (id: string) => Promise<void>;
   onUpdateProfile: (updates: { name?: string; phone?: string; preferredLanguage?: string }) => Promise<void>;
 }
@@ -15,7 +17,9 @@ export const NotificationsSettingsView: React.FC<NotificationsSettingsViewProps>
   userProfile,
   notifications,
   freshnessLimitMin,
+  defaultLimitedThresholdPct,
   onChangeFreshnessLimit,
+  onChangeDefaultLimitedThresholdPct,
   onMarkNotificationRead,
   onUpdateProfile,
 }) => {
@@ -105,8 +109,25 @@ export const NotificationsSettingsView: React.FC<NotificationsSettingsViewProps>
               className="w-full accent-emerald-600"
             />
             <p className="text-slate-500">
-              Facilities whose latest occupancy update is older than {freshnessLimitMin} minutes automatically display as{' '}
-              <strong>UNKNOWN</strong> (never shown as FREE). Default demo policy: 15 minutes.
+              Facilities whose latest source reading is older than {freshnessLimitMin} minutes automatically display as{' '}
+              <strong>UNKNOWN</strong> (never shown as FREE). Default policy: 15 minutes.
+            </p>
+          </div>
+          <div className="space-y-2 text-xs border-t border-slate-100 pt-3">
+            <label className="block font-medium text-slate-700">
+              Default LIMITED Threshold: <strong className="tabular-nums">{defaultLimitedThresholdPct}%</strong>
+            </label>
+            <input
+              type="range"
+              min={1}
+              max={50}
+              value={defaultLimitedThresholdPct}
+              onChange={(e) => onChangeDefaultLimitedThresholdPct(Number(e.target.value))}
+              className="w-full accent-emerald-600"
+            />
+            <p className="text-slate-500">
+              Facilities with verified capacity &le; {defaultLimitedThresholdPct}% remaining display as{' '}
+              <strong>LIMITED</strong> (default 10%), unless overridden per facility by an Operator or Authority.
             </p>
           </div>
         </div>

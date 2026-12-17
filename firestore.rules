@@ -94,7 +94,9 @@ service cloud.firestore {
           'hourlyRateInr', 'twoWheelerRateInr', 'covered', 'reservationSupported',
           'amenities', 'entryExitRestrictions', 'legalStatus', 'isClosed',
           'temporaryFull', 'availabilitySource', 'availabilityConfidence',
-          'lastUpdatedMs', 'approvalRef', 'approvalValidUntil', 'lastReservationId', 'isDemo',
+          'lastUpdatedMs', 'lastVerifiedAt', 'lastEvaluatedAt', 'evaluatedStatus',
+          'limitedThresholdPct', 'freshnessThresholdMin', 'lastStatusReason', 'lastEvaluationOrigin',
+          'approvalRef', 'approvalValidUntil', 'lastReservationId', 'isDemo',
           'documentNames', 'baySummary', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
@@ -110,9 +112,16 @@ service cloud.firestore {
         data.legalStatus in ['draft', 'submitted', 'under_review', 'approved', 'rejected', 'suspended'] &&
         data.isClosed is bool &&
         data.temporaryFull is bool &&
-        data.availabilitySource in ['cctv_cv', 'bay_sensors', 'gate_counter', 'owner_manual', 'driver_report', 'simulated_demo'] &&
+        data.availabilitySource in ['cctv_cv', 'bay_sensors', 'gate_counter', 'owner_manual', 'authorized_integration', 'driver_report', 'simulated_demo'] &&
         data.lastUpdatedMs is number &&
         data.isDemo is bool &&
+        (!('lastVerifiedAt' in data) || (data.lastVerifiedAt is string && data.lastVerifiedAt.size() <= 40)) &&
+        (!('lastEvaluatedAt' in data) || (data.lastEvaluatedAt is string && data.lastEvaluatedAt.size() <= 40)) &&
+        (!('evaluatedStatus' in data) || data.evaluatedStatus in ['FREE', 'LIMITED', 'FULL', 'UNKNOWN', 'CLOSED']) &&
+        (!('limitedThresholdPct' in data) || (data.limitedThresholdPct is number && data.limitedThresholdPct >= 1 && data.limitedThresholdPct <= 50)) &&
+        (!('freshnessThresholdMin' in data) || (data.freshnessThresholdMin is number && data.freshnessThresholdMin >= 1 && data.freshnessThresholdMin <= 120)) &&
+        (!('lastStatusReason' in data) || (data.lastStatusReason is string && data.lastStatusReason.size() <= 240)) &&
+        (!('lastEvaluationOrigin' in data) || data.lastEvaluationOrigin in ['scheduled_coordinator', 'immediate_booking', 'immediate_cancellation', 'immediate_checkin', 'immediate_checkout', 'immediate_operator', 'immediate_authority', 'initial_seed']) &&
         (!('lastReservationId' in data) || isValidId(data.lastReservationId)) &&
         (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 120)) &&
         (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 32)) &&
@@ -136,6 +145,39 @@ service cloud.firestore {
         (!('documentNames' in data) || (data.documentNames is list && data.documentNames.size() <= 10 && (data.documentNames.size() == 0 || data.documentNames[0] is string))) &&
         (!('baySummary' in data) || (data.baySummary is list && data.baySummary.size() <= 40)) &&
         data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidSchedulerLease(data) {
+      return data.keys().hasAll([
+          'id', 'holderUid', 'holderRole', 'holderSessionId', 'scope',
+          'cycleNumber', 'cycleIntervalSec', 'acquiredAtMs', 'leaseExpiresAtMs',
+          'nextCycleAtMs', 'lastEvaluatedCount', 'lastUpdatedCount', 'status',
+          'cycleStartedAtServer', 'updatedAtServer', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'holderUid', 'holderRole', 'holderSessionId', 'scope',
+          'cycleNumber', 'cycleIntervalSec', 'acquiredAtMs', 'leaseExpiresAtMs',
+          'nextCycleAtMs', 'lastCompletedAtMs', 'lastEvaluatedCount', 'lastUpdatedCount',
+          'status', 'lastError', 'cycleStartedAtServer', 'updatedAtServer', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.holderUid) &&
+        data.holderRole in ['authority', 'owner'] &&
+        data.holderSessionId is string && data.holderSessionId.size() >= 4 && data.holderSessionId.size() <= 128 &&
+        data.scope in ['network_all', 'operator_authorized'] &&
+        data.cycleNumber is int && data.cycleNumber >= 1 &&
+        data.cycleIntervalSec == 120 &&
+        data.acquiredAtMs is number &&
+        data.leaseExpiresAtMs is number &&
+        data.nextCycleAtMs is number &&
+        data.lastEvaluatedCount is int && data.lastEvaluatedCount >= 0 &&
+        data.lastUpdatedCount is int && data.lastUpdatedCount >= 0 &&
+        data.status in ['running', 'idle', 'error'] &&
+        (!('lastCompletedAtMs' in data) || data.lastCompletedAtMs is number) &&
+        (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 240)) &&
+        data.cycleStartedAtServer is timestamp &&
+        data.updatedAtServer is timestamp &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
     }
 
@@ -348,20 +390,28 @@ service cloud.firestore {
               'lat', 'lng', 'entranceLat', 'entranceLng', 'imageUrl', 'totalCapacity',
               'capacityByType', 'vehicleRestrictions', 'operatingHours', 'is24x7',
               'hourlyRateInr', 'twoWheelerRateInr', 'covered', 'reservationSupported',
-              'amenities', 'entryExitRestrictions', 'legalStatus', 'documentNames', 'updatedAt'
+              'amenities', 'entryExitRestrictions', 'legalStatus', 'documentNames',
+              'limitedThresholdPct', 'freshnessThresholdMin', 'updatedAt'
             ])) ||
           (isFacilityOperator(existing()) &&
             incoming().legalStatus == existing().legalStatus &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'occupiedSpaces', 'isClosed', 'temporaryFull', 'availabilitySource',
-              'availabilityConfidence', 'lastUpdatedMs', 'baySummary', 'updatedAt'
+              'availabilityConfidence', 'lastUpdatedMs', 'lastVerifiedAt', 'lastEvaluatedAt',
+              'evaluatedStatus', 'limitedThresholdPct', 'freshnessThresholdMin',
+              'lastStatusReason', 'lastEvaluationOrigin', 'baySummary', 'updatedAt'
             ])) ||
           (existing().legalStatus == 'approved' &&
             !existing().isClosed &&
             !existing().temporaryFull &&
             incoming().legalStatus == existing().legalStatus &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['occupiedSpaces', 'lastReservationId', 'lastUpdatedMs', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'occupiedSpaces', 'lastReservationId', 'lastUpdatedMs', 'lastVerifiedAt',
+              'lastEvaluatedAt', 'evaluatedStatus', 'lastStatusReason', 'lastEvaluationOrigin', 'updatedAt'
+            ]) &&
             incoming().occupiedSpaces == existing().occupiedSpaces + 1 &&
+            incoming().lastEvaluationOrigin == 'immediate_booking' &&
+            incoming().evaluatedStatus in ['FREE', 'LIMITED', 'FULL'] &&
             'lastReservationId' in incoming() &&
             !exists(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)) &&
             getAfter(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.driverId == request.auth.uid &&
@@ -369,8 +419,13 @@ service cloud.firestore {
             getAfter(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.status == 'confirmed') ||
           (existing().legalStatus == 'approved' &&
             incoming().legalStatus == existing().legalStatus &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['occupiedSpaces', 'lastReservationId', 'lastUpdatedMs', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'occupiedSpaces', 'lastReservationId', 'lastUpdatedMs', 'lastVerifiedAt',
+              'lastEvaluatedAt', 'evaluatedStatus', 'lastStatusReason', 'lastEvaluationOrigin', 'updatedAt'
+            ]) &&
             incoming().occupiedSpaces == existing().occupiedSpaces - 1 &&
+            incoming().lastEvaluationOrigin == 'immediate_cancellation' &&
+            incoming().evaluatedStatus in ['FREE', 'LIMITED', 'FULL'] &&
             'lastReservationId' in incoming() &&
             get(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.driverId == request.auth.uid &&
             get(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.facilityId == facilityId &&
@@ -497,9 +552,14 @@ service cloud.firestore {
                 'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(existing().facilityId)).data &&
                 request.auth.uid in get(/databases/$(database)/documents/facilities/$(existing().facilityId)).data.authorizedOperatorUids)
             ))) &&
-            existing().status == 'confirmed' &&
-            incoming().status in ['checked_in', 'completed', 'expired'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'qrUsedAt', 'validatedBy', 'updatedAt']))
+            (
+              (existing().status == 'confirmed' &&
+                incoming().status in ['checked_in', 'completed', 'expired'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'qrUsedAt', 'validatedBy', 'updatedAt'])) ||
+              (existing().status == 'checked_in' &&
+                incoming().status == 'completed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            ))
         );
       allow delete: if false;
     }
@@ -555,6 +615,54 @@ service cloud.firestore {
         incoming().id == logId &&
         incoming().actorUid == request.auth.uid;
       allow update, delete: if false;
+    }
+
+    // 11. System Coordinator Lease Lock (Single-coordinator 120s cycle, Authority/Operator only)
+    match /systemLocks/{lockId} {
+      allow get: if isValidId(lockId) && lockId == 'availabilityScheduler';
+      allow list: if false;
+      allow create: if isValidId(lockId) &&
+        lockId == 'availabilityScheduler' &&
+        (isAuthority() || isOperator()) &&
+        isValidSchedulerLease(incoming()) &&
+        incoming().id == lockId &&
+        incoming().holderUid == request.auth.uid &&
+        incoming().status == 'running' &&
+        incoming().cycleNumber == 1 &&
+        ((incoming().holderRole == 'authority' && isAuthority() && incoming().scope == 'network_all') ||
+          (incoming().holderRole == 'owner' && isOperator() && incoming().scope == 'operator_authorized')) &&
+        incoming().cycleStartedAtServer == request.time &&
+        incoming().updatedAtServer == request.time;
+      allow update: if isValidId(lockId) &&
+        lockId == 'availabilityScheduler' &&
+        (isAuthority() || isOperator()) &&
+        isValidSchedulerLease(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAtServer == request.time &&
+        (
+          (existing().status == 'running' &&
+            existing().holderUid == request.auth.uid &&
+            existing().holderSessionId == incoming().holderSessionId &&
+            incoming().holderUid == existing().holderUid &&
+            incoming().holderRole == existing().holderRole &&
+            incoming().scope == existing().scope &&
+            incoming().cycleNumber == existing().cycleNumber &&
+            incoming().cycleStartedAtServer == existing().cycleStartedAtServer &&
+            incoming().status in ['idle', 'error'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'lastCompletedAtMs', 'lastEvaluatedCount',
+              'lastUpdatedCount', 'lastError', 'updatedAtServer', 'updatedAt'
+            ])) ||
+          (incoming().status == 'running' &&
+            incoming().holderUid == request.auth.uid &&
+            incoming().cycleNumber == existing().cycleNumber + 1 &&
+            ((incoming().holderRole == 'authority' && isAuthority() && incoming().scope == 'network_all') ||
+              (incoming().holderRole == 'owner' && isOperator() && incoming().scope == 'operator_authorized')) &&
+            incoming().cycleStartedAtServer == request.time &&
+            ((existing().status != 'running' && request.time >= existing().cycleStartedAtServer + duration.value(115, 's')) ||
+              (existing().status == 'running' && request.time >= existing().updatedAtServer + duration.value(25, 's'))))
+        );
+      allow delete: if false;
     }
   }
 }

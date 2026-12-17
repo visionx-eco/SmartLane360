@@ -9,6 +9,8 @@ interface RoadsideIntelligenceViewProps {
   facilities: ParkingFacility[];
   restrictedSegments: RestrictedSegment[];
   freshnessLimitMin: number;
+  defaultLimitedThresholdPct: number;
+  uiClockMs: number;
   onJumpToBooking: () => void;
 }
 
@@ -16,6 +18,8 @@ export const RoadsideIntelligenceView: React.FC<RoadsideIntelligenceViewProps> =
   facilities,
   restrictedSegments,
   freshnessLimitMin,
+  defaultLimitedThresholdPct,
+  uiClockMs,
   onJumpToBooking,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -24,9 +28,17 @@ export const RoadsideIntelligenceView: React.FC<RoadsideIntelligenceViewProps> =
     return facilities
       .filter((f) => f.legalStatus === 'approved' && (f.category === 'roadside_bay' || f.category === 'side_lane'))
       .map((f) =>
-        evaluateFacilityForDriver(f, NAGPUR_DEFAULT_CENTER.lat, NAGPUR_DEFAULT_CENTER.lng, 'car', freshnessLimitMin)
+        evaluateFacilityForDriver(
+          f,
+          NAGPUR_DEFAULT_CENTER.lat,
+          NAGPUR_DEFAULT_CENTER.lng,
+          'car',
+          freshnessLimitMin,
+          uiClockMs,
+          defaultLimitedThresholdPct
+        )
       );
-  }, [facilities, freshnessLimitMin]);
+  }, [facilities, freshnessLimitMin, uiClockMs, defaultLimitedThresholdPct]);
 
   const selected = roadsideFacilities.find((f) => f.id === selectedId) || roadsideFacilities[0] || null;
 
@@ -94,6 +106,18 @@ export const RoadsideIntelligenceView: React.FC<RoadsideIntelligenceViewProps> =
                 </div>
                 <span className="text-xs font-semibold px-2.5 py-1 rounded bg-slate-100 text-slate-800 border border-slate-200 tabular-nums">
                   {selected.availabilityState}
+                  {selected.statusDiffersFromPersisted && selected.persistedStatus
+                    ? ` (Persisted: ${selected.persistedStatus})`
+                    : ''}
+                </span>
+              </div>
+
+              <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                <span>Source verified: {formatMinutesAgo(selected.minutesSinceUpdate)}</span>
+                <span>
+                  {selected.lastEvaluatedAt
+                    ? `Last scheduled check: ${new Date(selected.lastEvaluatedAt).toLocaleTimeString()}`
+                    : 'Awaiting scheduled evaluation'}
                 </span>
               </div>
 
