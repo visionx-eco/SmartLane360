@@ -6,16 +6,19 @@ import {
   Lock,
   ShieldCheck,
   ShieldOff,
+  Users,
 } from 'lucide-react';
 import {
   AuditLog,
   Complaint,
+  DataSourceMode,
   ParkingFacility,
   RestrictedSegment,
   UserProfile,
   VerificationRecord,
 } from '../types/smartlane';
 import { CATEGORY_LABELS } from '../lib/availabilityEngine';
+import type { SeedNetworkResult } from '../lib/smartlaneApi';
 
 interface AuthorityPortalViewProps {
   userProfile: UserProfile | null;
@@ -24,7 +27,11 @@ interface AuthorityPortalViewProps {
   restrictedSegments: RestrictedSegment[];
   complaints: Complaint[];
   auditLogs: AuditLog[];
-  onSeedDemoNetwork: () => Promise<number>;
+  managedUsers: UserProfile[];
+  dataMode: DataSourceMode;
+  onSeedDemoNetwork: () => Promise<SeedNetworkResult>;
+  onAssignUserRole: (targetUid: string, nextRole: 'driver' | 'owner') => Promise<void>;
+  onSetDemoFacilityAccess: (targetOperatorUid: string, grantAccess: boolean) => Promise<number>;
   onVerifyFacility: (params: {
     facility: ParkingFacility;
     decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked';
@@ -48,15 +55,19 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
   restrictedSegments,
   complaints,
   auditLogs,
+  managedUsers,
+  dataMode,
   onSeedDemoNetwork,
+  onAssignUserRole,
+  onSetDemoFacilityAccess,
   onVerifyFacility,
   onCreateRestrictedSegment,
   onResolveComplaint,
 }) => {
-  const [tab, setTab] = useState<'verification' | 'restricted' | 'complaints' | 'audit'>('verification');
+  const [tab, setTab] = useState<'verification' | 'restricted' | 'complaints' | 'users' | 'audit'>('verification');
   const [selectedId, setSelectedId] = useState<string>('');
   const [reason, setReason] = useState('');
-  const [approvalRef, setApprovalRef] = useState('DEMO-NMC-2027-');
+  const [approvalRef, setApprovalRef] = useState('DEMO-NMC-2027-001');
   const [validUntil, setValidUntil] = useState('2028-03-31');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -73,13 +84,22 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
 
   const stats = useMemo(() => {
-    const approved = facilities.filter((f) => f.legalStatus === 'approved').length;
+    const approvedList = facilities.filter((f) => f.legalStatus === 'approved');
+    const openApproved = approvedList.filter((f) => !f.isClosed);
+    const closedApproved = approvedList.filter((f) => f.isClosed);
+    const approved = approvedList.length;
     const pending = facilities.filter((f) => f.legalStatus === 'submitted' || f.legalStatus === 'under_review').length;
     const rejected = facilities.filter((f) => f.legalStatus === 'rejected').length;
     const suspended = facilities.filter((f) => f.legalStatus === 'suspended').length;
-    const totalCap = facilities.reduce((s, f) => s + (f.legalStatus === 'approved' ? f.totalCapacity : 0), 0);
-    const totalOcc = facilities.reduce((s, f) => s + (f.legalStatus === 'approved' ? f.occupiedSpaces : 0), 0);
-    return { approved, pending, rejected, suspended, totalCap, totalOcc };
+    const openCap = openApproved.reduce((s, f) => s + f.totalCapacity, 0);
+    const closedCap = closedApproved.reduce((s, f) => s + f.totalCapacity, 0);
+    const totalCap = openCap + closedCap;
+    const totalOcc = openApproved.reduce(
+      (s, f) => s + Math.min(Math.max(0, f.occupiedSpaces), f.totalCapacity),
+      0
+    );
+    const available = Math.max(0, openCap - totalOcc);
+    return { approved, pending, rejected, suspended, openCap, closedCap, totalCap, totalOcc, available };
   }, [facilities]);
 
   if (!userProfile || userProfile.role !== 'authority') {
@@ -99,8 +119,26 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
   const handleDecision = async (decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked') => {
     if (!selectedFacility) return;
     if (reason.trim().length < 4) {
-      setNotice({ type: 'error', text: 'Enter an official verification reason before recording decision.' });
+      setNotice({ type: 'error', text: 'Enter an official verification reason (min 4 characters) before recording decision.' });
       return;
+    }
+    if (decision === 'approved') {
+      const ref = approvalRef.trim();
+      if (ref.length < 6 || ref.endsWith('-')) {
+        setNotice({
+          type: 'error',
+          text: 'Enter a complete Approval Reference (e.g. DEMO-NMC-2027-001) before approving.',
+        });
+        return;
+      }
+      const validMs = Date.parse(`${validUntil}T23:59:59Z`);
+      if (!Number.isFinite(validMs) || validMs <= Date.now()) {
+        setNotice({
+          type: 'error',
+          text: 'Approval Valid Until date must be in the future.',
+        });
+        return;
+      }
     }
     setBusy(true);
     setNotice(null);
@@ -128,13 +166,16 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
     setBusy(true);
     setNotice(null);
     try {
-      const count = await onSeedDemoNetwork();
+      const res = await onSeedDemoNetwork();
       setNotice({
         type: 'success',
-        text: `Seeded ${count} Nagpur demonstration facilities, restricted zones, and demo verification records into Firestore.`,
+        text:
+          res.addedFacilities === 0 && res.addedSegments === 0 && res.addedVerifications === 0
+            ? `All ${res.skippedFacilities} Nagpur demonstration facilities already exist in Firestore. Existing records and operational counts were preserved untouched.`
+            : `Initialized ${res.addedFacilities} missing demo facilities, ${res.addedSegments} restricted zones, and ${res.addedVerifications} verification records (${res.skippedFacilities} existing records preserved).`,
       });
     } catch (err) {
-      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Failed to seed demo network.' });
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Failed to initialize demo network.' });
     } finally {
       setBusy(false);
     }
@@ -171,7 +212,10 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <p className="text-xs text-emerald-400 font-medium">
-              Authority Governance Portal · DEMO / SIMULATED Regulatory Workspace
+              Authority Governance Portal ·{' '}
+              {dataMode === 'uninitialized_preview'
+                ? 'Preview Mode (DB Not Initialized)'
+                : 'Live Firestore Governance'}
             </p>
             <h2 className="text-2xl font-bold mt-0.5">Facility Verification & Curb Governance</h2>
           </div>
@@ -182,11 +226,11 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
             className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 self-start md:self-auto"
           >
             <Database className="w-4 h-4" />
-            Seed / Reset Nagpur Demo Network
+            Initialize Missing Demo Data (Safe)
           </button>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-6 gap-4 border-t border-slate-800 pt-4 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 border-t border-slate-800 pt-4 text-xs">
           <div>
             <span className="text-slate-400 block">Total Sites</span>
             <span className="text-xl font-bold tabular-nums">{facilities.length}</span>
@@ -208,9 +252,12 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
             <span className="text-xl font-bold text-slate-300 tabular-nums">{stats.suspended}</span>
           </div>
           <div>
-            <span className="text-slate-400 block">Verified Occupancy</span>
+            <span className="text-slate-400 block">Open Occ / Cap ({stats.available} free)</span>
             <span className="text-xl font-bold tabular-nums">
-              {stats.totalOcc}/{stats.totalCap}
+              {stats.totalOcc}/{stats.openCap}
+            </span>
+            <span className="text-[11px] text-slate-400 block tabular-nums">
+              {stats.closedCap > 0 ? `+${stats.closedCap} closed (${stats.totalCap} total)` : `${stats.totalCap} total`}
             </span>
           </div>
         </div>
@@ -222,6 +269,7 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
           { id: 'verification', label: `Facility Verification (${facilities.length})` },
           { id: 'restricted', label: `Restricted Roads (${restrictedSegments.length})` },
           { id: 'complaints', label: `Complaints (${complaints.length})` },
+          { id: 'users', label: `User Roles (${managedUsers.length})` },
           { id: 'audit', label: `Audit & Decisions (${verificationRecords.length})` },
         ].map((t) => (
           <button
@@ -550,6 +598,105 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
                   )}
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'users' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-emerald-600" />
+              <h3 className="text-base font-bold text-slate-900">User Role Governance</h3>
+            </div>
+            <span className="text-xs text-slate-500">
+              Ordinary users cannot self-assign Authority; only Authority assigns Operator roles.
+            </span>
+          </div>
+          {managedUsers.length === 0 ? (
+            <p className="text-xs text-slate-500">No user profiles loaded yet.</p>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {managedUsers.map((u) => {
+                const hasDemoAccess = facilities.some(
+                  (f) => f.isDemo && (f.authorizedOperatorUids?.includes(u.uid) ?? false)
+                );
+                return (
+                  <div key={u.uid} className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-semibold text-slate-900">{u.name}</div>
+                      <div className="text-slate-500">{u.email}</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-semibold uppercase">
+                        {u.role}
+                      </span>
+                      {u.role === 'owner' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setNotice(null);
+                            try {
+                              const count = await onSetDemoFacilityAccess(u.uid, !hasDemoAccess);
+                              setNotice({
+                                type: 'success',
+                                text: !hasDemoAccess
+                                  ? `Granted delegated operator access to ${u.email} across ${count} Nagpur demonstration facilities.`
+                                  : `Revoked delegated demonstration facility access for ${u.email} across ${count} facilities.`,
+                              });
+                            } catch (err) {
+                              setNotice({
+                                type: 'error',
+                                text: err instanceof Error ? err.message : 'Demo access delegation update failed.',
+                              });
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className={`px-3 py-1.5 rounded-lg font-medium border transition-colors ${
+                            hasDemoAccess
+                              ? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                              : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          }`}
+                        >
+                          {hasDemoAccess ? 'Revoke Demo Access' : 'Grant Demo Lot Access'}
+                        </button>
+                      )}
+                      {u.role !== 'authority' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setNotice(null);
+                            try {
+                              const nextRole = u.role === 'owner' ? 'driver' : 'owner';
+                              await onAssignUserRole(u.uid, nextRole);
+                              setNotice({
+                                type: 'success',
+                                text: `Updated ${u.email} role to ${nextRole.toUpperCase()}.`,
+                              });
+                            } catch (err) {
+                              setNotice({
+                                type: 'error',
+                                text: err instanceof Error ? err.message : 'Role update failed.',
+                              });
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 border border-slate-200 rounded-lg font-medium hover:bg-slate-50"
+                        >
+                          {u.role === 'owner' ? 'Set as Driver' : 'Promote to Operator'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

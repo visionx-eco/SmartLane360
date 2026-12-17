@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bell, Check, Settings } from 'lucide-react';
 import { AppNotification, UserProfile } from '../types/smartlane';
 
@@ -23,6 +23,12 @@ export const NotificationsSettingsView: React.FC<NotificationsSettingsViewProps>
   const [phone, setPhone] = useState(userProfile?.phone || '');
   const [lang, setLang] = useState(userProfile?.preferredLanguage || 'en');
   const [savedMsg, setSavedMsg] = useState('');
+
+  useEffect(() => {
+    setName(userProfile?.name || '');
+    setPhone(userProfile?.phone || '');
+    setLang(userProfile?.preferredLanguage || 'en');
+  }, [userProfile?.uid, userProfile?.name, userProfile?.phone, userProfile?.preferredLanguage]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

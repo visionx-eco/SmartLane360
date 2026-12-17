@@ -63,6 +63,7 @@ export interface ParkingFacility {
   category: ParkingCategory;
   ownerId: string;
   ownerName?: string;
+  authorizedOperatorUids?: string[];
   contactPhone?: string;
   address: string;
   area?: string;
@@ -216,10 +217,18 @@ export interface AuditLog {
   createdAt: string;
 }
 
+export type DataSourceMode =
+  | 'loading'
+  | 'uninitialized_preview'
+  | 'live_seeded'
+  | 'live_custom'
+  | 'error';
+
 export interface EvaluatedFacility extends ParkingFacility {
   availabilityState: AvailabilityState;
   availableSpaces: number;
   isStale: boolean;
+  isApprovalExpired: boolean;
   minutesSinceUpdate: number;
   distanceKm: number;
   walkingMinutes: number;

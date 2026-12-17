@@ -90,7 +90,11 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
 
   const myFacilities = useMemo(() => {
     if (!userProfile) return [];
-    return facilities.filter((f) => f.ownerId === userProfile.uid);
+    return facilities.filter(
+      (f) =>
+        f.ownerId === userProfile.uid ||
+        (f.authorizedOperatorUids?.includes(userProfile.uid) ?? false)
+    );
   }, [facilities, userProfile]);
 
   const activeFacility = myFacilities.find((f) => f.id === selectedFacilityId) || myFacilities[0] || null;
@@ -114,7 +118,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
         <Building2 className="w-8 h-8 text-emerald-600 mx-auto" />
         <h2 className="text-xl font-bold text-slate-900">Parking Owner & Operator Portal</h2>
         <p className="text-sm text-slate-600 max-w-md mx-auto">
-          Sign in to register parking facilities, manage live occupancy counts, and validate single-use QR entry passes.
+          Sign in with a Parking Operator account to register parking facilities, manage live occupancy counts, and validate single-use QR entry passes.
         </p>
         <button
           type="button"
@@ -123,6 +127,30 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
         >
           Sign In to Operator Portal
         </button>
+      </div>
+    );
+  }
+
+  if (userProfile.role === 'authority') {
+    return (
+      <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-4">
+        <Building2 className="w-8 h-8 text-slate-700 mx-auto" />
+        <h2 className="text-xl font-bold text-slate-900">Authority & Operator Roles Are Separated</h2>
+        <p className="text-sm text-slate-600 max-w-lg mx-auto">
+          You are signed in as an <strong>Authority Administrator</strong> ({userProfile.email}). Authority accounts do not own or operate demo facilities and cannot act as Parking Operators. Use the Authority Portal to verify operator submissions and govern restricted zones, or sign in with a Parking Operator account to test facility operations.
+        </p>
+      </div>
+    );
+  }
+
+  if (userProfile.role !== 'owner') {
+    return (
+      <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-4">
+        <Building2 className="w-8 h-8 text-amber-600 mx-auto" />
+        <h2 className="text-xl font-bold text-slate-900">Parking Operator Role Required</h2>
+        <p className="text-sm text-slate-600 max-w-lg mx-auto">
+          Your account ({userProfile.email}) is registered as a <strong>Driver</strong>. Firestore security rules block drivers from registering parking facilities, modifying occupancy counts, or validating QR passes. An Authority Administrator can assign Operator permissions, or sign in with a Parking Operator account.
+        </p>
       </div>
     );
   }
@@ -263,7 +291,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 border-t border-slate-800 pt-4 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 border-t border-slate-800 pt-4 text-xs">
           <div>
             <span className="text-slate-400 block">My Facilities</span>
             <span className="text-xl font-bold tabular-nums">{myFacilities.length}</span>
@@ -334,7 +362,9 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
             <h3 className="text-base font-bold text-slate-900">Registered Facilities</h3>
             {myFacilities.length === 0 ? (
               <div className="p-6 text-center bg-slate-50 border border-slate-200 rounded-lg space-y-3">
-                <p className="text-xs text-slate-600">You have not registered a facility under your account yet.</p>
+                <p className="text-xs text-slate-600">
+                  No facilities are owned by or delegated to your Operator account yet. You can register a new facility below, or ask an Authority Administrator to grant delegated access to Nagpur demonstration facilities from User Role Governance.
+                </p>
                 <button
                   type="button"
                   onClick={() => setTab('register')}
@@ -347,6 +377,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
               <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
                 {myFacilities.map((f) => {
                   const avail = computeAvailabilityState(f, freshnessLimitMin);
+                  const isDirectOwner = f.ownerId === userProfile.uid;
                   return (
                     <button
                       key={f.id}
@@ -364,11 +395,22 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                           {f.legalStatus}
                         </span>
                       </div>
-                      <div className="text-xs text-slate-500 mt-1 flex items-center justify-between tabular-nums">
+                      <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center justify-between gap-1 tabular-nums">
                         <span>{CATEGORY_LABELS[f.category]}</span>
                         <span>
                           {f.occupiedSpaces}/{f.totalCapacity} ({avail.state})
                         </span>
+                      </div>
+                      <div className="mt-1.5 text-[11px]">
+                        {isDirectOwner ? (
+                          <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-medium">
+                            Direct Owner
+                          </span>
+                        ) : (
+                          <span className="inline-block px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-medium">
+                            Synthetic Demo · Authority Delegated
+                          </span>
+                        )}
                       </div>
                     </button>
                   );
@@ -380,9 +422,20 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
           <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             {activeFacility ? (
               <>
-                <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
                   <div>
-                    <div className="text-xs text-slate-500">{CATEGORY_LABELS[activeFacility.category]}</div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      <span>{CATEGORY_LABELS[activeFacility.category]}</span>
+                      {activeFacility.ownerId === userProfile.uid ? (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-medium">
+                          Direct Owner
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 text-[11px] font-medium">
+                          Synthetic Demo · Authority Delegated
+                        </span>
+                      )}
+                    </div>
                     <h3 className="text-lg font-bold text-slate-900 mt-0.5">{activeFacility.name}</h3>
                     <p className="text-xs text-slate-600 mt-0.5">
                       Legal Status: <strong className="uppercase">{activeFacility.legalStatus}</strong> ·{' '}
@@ -640,7 +693,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
 
             <div>
               <label className="block font-medium text-slate-700 mb-1">Capacity: Two-Wheeler / Car / Other</label>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <input
                   type="number"
                   min={0}
@@ -648,6 +701,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                   onChange={(e) => setCapTwoWheeler(e.target.value)}
                   className="px-2 py-2 border border-slate-200 rounded-lg tabular-nums"
                   title="Two-wheeler bays"
+                  placeholder="2W bays"
                 />
                 <input
                   type="number"
@@ -656,6 +710,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                   onChange={(e) => setCapCar(e.target.value)}
                   className="px-2 py-2 border border-slate-200 rounded-lg tabular-nums"
                   title="Car bays"
+                  placeholder="Car bays"
                 />
                 <input
                   type="number"
@@ -664,6 +719,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
                   onChange={(e) => setCapOther(e.target.value)}
                   className="px-2 py-2 border border-slate-200 rounded-lg tabular-nums"
                   title="Other bays"
+                  placeholder="Other bays"
                 />
               </div>
             </div>

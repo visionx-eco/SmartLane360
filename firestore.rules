@@ -39,6 +39,19 @@ service cloud.firestore {
       );
     }
 
+    function isOperator() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'owner';
+    }
+
+    function isFacilityOperator(facData) {
+      return isOperator() && (
+        facData.ownerId == request.auth.uid ||
+        ('authorizedOperatorUids' in facData && request.auth.uid in facData.authorizedOperatorUids)
+      );
+    }
+
     // Validation Blueprints
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt']) &&
@@ -74,7 +87,7 @@ service cloud.firestore {
           'lastUpdatedMs', 'isDemo', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'category', 'ownerId', 'ownerName', 'contactPhone',
+          'id', 'name', 'category', 'ownerId', 'ownerName', 'authorizedOperatorUids', 'contactPhone',
           'address', 'area', 'roadName', 'roadSide', 'lat', 'lng',
           'entranceLat', 'entranceLng', 'imageUrl', 'totalCapacity', 'occupiedSpaces',
           'capacityByType', 'vehicleRestrictions', 'operatingHours', 'is24x7',
@@ -86,6 +99,7 @@ service cloud.firestore {
         ]) &&
         isValidId(data.id) &&
         isValidId(data.ownerId) &&
+        (!('authorizedOperatorUids' in data) || (data.authorizedOperatorUids is list && data.authorizedOperatorUids.size() <= 25 && (data.authorizedOperatorUids.size() == 0 || data.authorizedOperatorUids[0] is string))) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 160 &&
         data.category in ['side_lane', 'municipal_lot', 'commercial_building', 'vacant_plot', 'roadside_bay', 'private_institutional'] &&
         data.address is string && data.address.size() >= 3 && data.address.size() <= 240 &&
@@ -294,16 +308,27 @@ service cloud.firestore {
     match /facilities/{facilityId} {
       allow get: if isValidId(facilityId) && (
         resource.data.legalStatus == 'approved' ||
-        (isSignedIn() && (resource.data.ownerId == request.auth.uid || isAuthority()))
+        (isSignedIn() && (
+          resource.data.ownerId == request.auth.uid ||
+          ('authorizedOperatorUids' in resource.data && request.auth.uid in resource.data.authorizedOperatorUids) ||
+          isAuthority()
+        ))
       );
       allow list: if resource.data.legalStatus == 'approved' ||
-        (isSignedIn() && (resource.data.ownerId == request.auth.uid || isAuthority()));
+        (isSignedIn() && (
+          resource.data.ownerId == request.auth.uid ||
+          ('authorizedOperatorUids' in resource.data && request.auth.uid in resource.data.authorizedOperatorUids) ||
+          isAuthority()
+        ));
       allow create: if isValidId(facilityId) &&
         isSignedIn() &&
         isValidFacility(incoming()) &&
         incoming().id == facilityId &&
         (
-          (incoming().ownerId == request.auth.uid && incoming().legalStatus in ['draft', 'submitted']) ||
+          (isOperator() &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().legalStatus in ['draft', 'submitted'] &&
+            !('authorizedOperatorUids' in incoming())) ||
           isAuthority()
         );
       allow update: if isValidId(facilityId) &&
@@ -314,7 +339,8 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         (
           isAuthority() ||
-          (existing().ownerId == request.auth.uid &&
+          (isOperator() &&
+            existing().ownerId == request.auth.uid &&
             incoming().legalStatus in ['draft', 'submitted'] &&
             existing().legalStatus in ['draft', 'submitted', 'rejected'] &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -324,7 +350,7 @@ service cloud.firestore {
               'hourlyRateInr', 'twoWheelerRateInr', 'covered', 'reservationSupported',
               'amenities', 'entryExitRestrictions', 'legalStatus', 'documentNames', 'updatedAt'
             ])) ||
-          (existing().ownerId == request.auth.uid &&
+          (isFacilityOperator(existing()) &&
             incoming().legalStatus == existing().legalStatus &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'occupiedSpaces', 'isClosed', 'temporaryFull', 'availabilitySource',
@@ -385,17 +411,35 @@ service cloud.firestore {
     // 6. Occupancy Logs (Immutable audit of count changes)
     match /occupancyLogs/{logId} {
       allow get: if isValidId(logId) && isSignedIn() && (
-        isAuthority() || resource.data.facilityOwnerId == request.auth.uid
+        isAuthority() ||
+        resource.data.facilityOwnerId == request.auth.uid ||
+        (isOperator() &&
+          exists(/databases/$(database)/documents/facilities/$(resource.data.facilityId)) &&
+          'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data &&
+          request.auth.uid in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data.authorizedOperatorUids)
       );
       allow list: if isSignedIn() && (
-        isAuthority() || resource.data.facilityOwnerId == request.auth.uid
+        isAuthority() ||
+        resource.data.facilityOwnerId == request.auth.uid ||
+        (isOperator() &&
+          exists(/databases/$(database)/documents/facilities/$(resource.data.facilityId)) &&
+          'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data &&
+          request.auth.uid in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data.authorizedOperatorUids)
       );
       allow create: if isValidId(logId) &&
         isSignedIn() &&
         isValidOccupancyLog(incoming()) &&
         incoming().id == logId &&
         incoming().actorUid == request.auth.uid &&
-        (isAuthority() || incoming().facilityOwnerId == request.auth.uid);
+        (
+          isAuthority() ||
+          (isOperator() && (
+            incoming().facilityOwnerId == request.auth.uid ||
+            (exists(/databases/$(database)/documents/facilities/$(incoming().facilityId)) &&
+              'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data &&
+              request.auth.uid in get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.authorizedOperatorUids)
+          ))
+        );
       allow update, delete: if false;
     }
 
@@ -404,11 +448,19 @@ service cloud.firestore {
       allow get: if isValidId(reservationId) && isSignedIn() && (
         resource.data.driverId == request.auth.uid ||
         resource.data.facilityOwnerId == request.auth.uid ||
+        (isOperator() &&
+          exists(/databases/$(database)/documents/facilities/$(resource.data.facilityId)) &&
+          'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data &&
+          request.auth.uid in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data.authorizedOperatorUids) ||
         isAuthority()
       );
       allow list: if isSignedIn() && (
         resource.data.driverId == request.auth.uid ||
         resource.data.facilityOwnerId == request.auth.uid ||
+        (isOperator() &&
+          exists(/databases/$(database)/documents/facilities/$(resource.data.facilityId)) &&
+          'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data &&
+          request.auth.uid in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data.authorizedOperatorUids) ||
         isAuthority()
       );
       allow create: if isValidId(reservationId) &&
@@ -421,7 +473,10 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/facilities/$(incoming().facilityId)) &&
         get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.legalStatus == 'approved' &&
         get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.reservationSupported == true &&
-        get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.ownerId == incoming().facilityOwnerId;
+        get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.ownerId == incoming().facilityOwnerId &&
+        getAfter(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.lastReservationId == reservationId &&
+        getAfter(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.occupiedSpaces ==
+          get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.occupiedSpaces + 1;
       allow update: if isValidId(reservationId) &&
         isSignedIn() &&
         isValidReservation(incoming()) &&
@@ -436,7 +491,12 @@ service cloud.firestore {
             existing().status == 'confirmed' &&
             incoming().status == 'cancelled' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
-          ((existing().facilityOwnerId == request.auth.uid || isAuthority()) &&
+          ((isAuthority() || (isOperator() && (
+              existing().facilityOwnerId == request.auth.uid ||
+              (exists(/databases/$(database)/documents/facilities/$(existing().facilityId)) &&
+                'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(existing().facilityId)).data &&
+                request.auth.uid in get(/databases/$(database)/documents/facilities/$(existing().facilityId)).data.authorizedOperatorUids)
+            ))) &&
             existing().status == 'confirmed' &&
             incoming().status in ['checked_in', 'completed', 'expired'] &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'qrUsedAt', 'validatedBy', 'updatedAt']))

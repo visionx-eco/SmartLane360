@@ -38,7 +38,7 @@ export const QrPassModal: React.FC<QrPassModalProps> = ({ reservation, onClose, 
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full overflow-hidden shadow-xl">
+      <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-xl">
         <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <p className="text-xs text-emerald-400 font-medium">Single-Use Entry Verification Pass</p>

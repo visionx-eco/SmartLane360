@@ -48,6 +48,45 @@ export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: numb
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+export function isApprovalExpired(
+  approvalValidUntil: string | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!approvalValidUntil || !approvalValidUntil.trim()) return false;
+  const trimmed = approvalValidUntil.trim();
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? Date.parse(`${trimmed}T23:59:59Z`)
+    : Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return false;
+  return parsed < nowMs;
+}
+
+export function isWithinOperatingHours(
+  operatingHours: string | undefined,
+  is24x7: boolean | undefined,
+  targetIso: string
+): boolean {
+  if (is24x7) return true;
+  const raw = (operatingHours || '').trim().toLowerCase();
+  if (!raw || raw.includes('24x7') || raw.includes('24/7')) return true;
+
+  const match = raw.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+  if (!match) return true;
+
+  const targetDate = new Date(targetIso);
+  if (!Number.isFinite(targetDate.getTime())) return false;
+
+  const openMin = Number(match[1]) * 60 + Number(match[2]);
+  const closeMin = Number(match[3]) * 60 + Number(match[4]);
+  const arrivalMin = targetDate.getHours() * 60 + targetDate.getMinutes();
+
+  if (closeMin >= openMin) {
+    return arrivalMin >= openMin && arrivalMin <= closeMin;
+  }
+  // Overnight window (e.g. 20:00 - 06:00)
+  return arrivalMin >= openMin || arrivalMin <= closeMin;
+}
+
 export function computeAvailabilityState(
   facility: ParkingFacility,
   freshnessLimitMin: number = DEFAULT_FRESHNESS_LIMIT_MIN,
@@ -58,6 +97,9 @@ export function computeAvailabilityState(
   isStale: boolean;
   minutesSinceUpdate: number;
 } {
+  const safeCap = Math.max(1, facility.totalCapacity);
+  const safeOcc = Math.min(Math.max(0, facility.occupiedSpaces), safeCap);
+
   if (facility.isClosed) {
     return {
       state: 'CLOSED',
@@ -74,13 +116,13 @@ export function computeAvailabilityState(
   if (isStale || (facility.availabilityConfidence !== undefined && facility.availabilityConfidence < 50)) {
     return {
       state: 'UNKNOWN',
-      availableSpaces: Math.max(0, facility.totalCapacity - facility.occupiedSpaces),
+      availableSpaces: Math.max(0, safeCap - safeOcc),
       isStale: true,
       minutesSinceUpdate,
     };
   }
 
-  const rawAvailable = Math.max(0, facility.totalCapacity - facility.occupiedSpaces);
+  const rawAvailable = Math.max(0, safeCap - safeOcc);
   if (facility.temporaryFull || rawAvailable === 0) {
     return {
       state: 'FULL',
@@ -90,7 +132,7 @@ export function computeAvailabilityState(
     };
   }
 
-  const ratio = rawAvailable / Math.max(1, facility.totalCapacity);
+  const ratio = rawAvailable / safeCap;
   if (rawAvailable <= 5 || ratio <= 0.15) {
     return {
       state: 'LIMITED',
@@ -117,6 +159,7 @@ export function evaluateFacilityForDriver(
   nowMs: number = Date.now()
 ): EvaluatedFacility {
   const avail = computeAvailabilityState(facility, freshnessLimitMin, nowMs);
+  const approvalExpired = isApprovalExpired(facility.approvalValidUntil, nowMs);
   const distanceKm = haversineKm(userLat, userLng, facility.entranceLat || facility.lat, facility.entranceLng || facility.lng);
   const walkingMinutes = Math.max(1, Math.round((distanceKm * 1000) / 75));
 
@@ -135,6 +178,9 @@ export function evaluateFacilityForDriver(
   if (facility.legalStatus !== 'approved') {
     score = -1000;
     reason = 'Excluded: not legally approved';
+  } else if (approvalExpired) {
+    score = -900;
+    reason = 'Excluded: authority approval period expired';
   } else if (!eligibleForVehicle) {
     score = -500;
     reason = `Not eligible for ${vehicleType.replace('_', '-')}`;
@@ -172,6 +218,7 @@ export function evaluateFacilityForDriver(
     availabilityState: avail.state,
     availableSpaces: avail.availableSpaces,
     isStale: avail.isStale,
+    isApprovalExpired: approvalExpired,
     minutesSinceUpdate: avail.minutesSinceUpdate,
     distanceKm: Number(distanceKm.toFixed(2)),
     walkingMinutes,

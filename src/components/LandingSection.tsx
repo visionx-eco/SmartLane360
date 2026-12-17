@@ -81,17 +81,17 @@ export const LandingSection: React.FC<LandingSectionProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-4 border-t border-slate-800 pt-5 text-xs">
+            <div className="grid grid-cols-3 gap-3 sm:gap-4 border-t border-slate-800 pt-5 text-xs">
               <div>
-                <div className="text-2xl font-bold text-white tabular-nums">{approvedCount}</div>
+                <div className="text-xl sm:text-2xl font-bold text-white tabular-nums">{approvedCount}</div>
                 <div className="text-slate-400 mt-0.5">Verified Demo Sites</div>
               </div>
               <div>
-                <div className="text-2xl font-bold text-white tabular-nums">{totalCapacity}</div>
+                <div className="text-xl sm:text-2xl font-bold text-white tabular-nums">{totalCapacity}</div>
                 <div className="text-slate-400 mt-0.5">Authorized Bays</div>
               </div>
               <div>
-                <div className="text-2xl font-bold text-emerald-400 tabular-nums">6</div>
+                <div className="text-xl sm:text-2xl font-bold text-emerald-400 tabular-nums">6</div>
                 <div className="text-slate-400 mt-0.5">Facility Categories</div>
               </div>
             </div>

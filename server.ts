@@ -1,8 +1,8 @@
 import 'dotenv/config';
-import express, { Request, Response, NextFunction } from 'express';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -101,6 +101,33 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', aiConfigured: Boolean(getGeminiClient()) });
 });
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`Upstream timeout after ${ms}ms`)), ms)),
+  ]);
+}
+
+function buildDeterministicInsights(summary: Record<string, unknown>) {
+  const approvedCount = Number(summary.approvedFacilities ?? 0);
+  const totalCap = Number(summary.totalApprovedCapacity ?? 0);
+  const totalOcc = Number(summary.totalApprovedOccupied ?? 0);
+  const staleCount = Number(summary.staleCount ?? 0);
+  const utilPct = totalCap > 0 ? Math.round((totalOcc / totalCap) * 100) : 0;
+
+  return {
+    aiPowered: false,
+    headline: 'Deterministic Network Demand Summary (Simulated Demo Metrics)',
+    insights: [
+      `Currently tracking ${approvedCount} approved facilities with ${totalOcc}/${totalCap} spaces occupied (${utilPct}% network utilization).`,
+      staleCount > 0
+        ? `${staleCount} approved facility feed(s) exceed the freshness threshold and are automatically downgraded to UNKNOWN in driver discovery.`
+        : 'All approved facilities currently report fresh occupancy timestamps within the configured freshness threshold.',
+      'Sitabuldi and Central Avenue corridors peak between 11:00 and 20:00; directing two-wheelers to authorized side lanes and vacant plots near Metro corridors reduces illegal curb stopping.',
+    ],
+  };
+}
+
 // Natural-language & multilingual parking search intent parser
 app.post('/api/ai/search', rateLimit(20, 60_000), async (req, res) => {
   try {
@@ -114,34 +141,37 @@ app.post('/api/ai/search', rateLimit(20, 60_000), async (req, res) => {
       return res.json(deterministicQueryParse(query));
     }
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
-      input: `Parse this parking search request into structured SmartLane search filters: "${query}"`,
-      system_instruction:
-        'You are SmartLane Parking Search Assistant for Nagpur, India. Convert natural language parking requests (in English, Hindi, or Marathi) into structured search filters. Never invent availability, never certify legal parking, and never override legal verification rules. Only extract filter intent.',
-      store: false,
-      generation_config: { thinking_level: 'low' },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            searchTerm: { type: 'string', description: 'Area, road, or landmark keyword in Nagpur (empty string if none).' },
-            category: {
-              type: 'string',
-              description: 'One of side_lane, municipal_lot, commercial_building, vacant_plot, roadside_bay, private_institutional, or empty string.',
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: `Parse this parking search request into structured SmartLane search filters: "${query}"`,
+        system_instruction:
+          'You are SmartLane Parking Search Assistant for Nagpur, India. Convert natural language parking requests (in English, Hindi, or Marathi) into structured search filters. Never invent availability, never certify legal parking, and never override legal verification rules. Only extract filter intent.',
+        store: false,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              searchTerm: { type: 'string', description: 'Area, road, or landmark keyword in Nagpur (empty string if none).' },
+              category: {
+                type: 'string',
+                description: 'One of side_lane, municipal_lot, commercial_building, vacant_plot, roadside_bay, private_institutional, or empty string.',
+              },
+              vehicleType: { type: 'string', description: 'One of two_wheeler, car, other, or empty string.' },
+              coveredOnly: { type: 'boolean' },
+              reservationOnly: { type: 'boolean' },
+              sortBy: { type: 'string', description: 'One of best_match, nearest, lowest_price, most_available.' },
+              explanation: { type: 'string', description: 'Helpful 1-sentence explanation in the user language reminding that only verified facilities are eligible.' },
             },
-            vehicleType: { type: 'string', description: 'One of two_wheeler, car, other, or empty string.' },
-            coveredOnly: { type: 'boolean' },
-            reservationOnly: { type: 'boolean' },
-            sortBy: { type: 'string', description: 'One of best_match, nearest, lowest_price, most_available.' },
-            explanation: { type: 'string', description: 'Helpful 1-sentence explanation in the user language reminding that only verified facilities are eligible.' },
+            required: ['searchTerm', 'category', 'vehicleType', 'coveredOnly', 'reservationOnly', 'sortBy', 'explanation'],
           },
-          required: ['searchTerm', 'category', 'vehicleType', 'coveredOnly', 'reservationOnly', 'sortBy', 'explanation'],
         },
-      },
-    });
+      }),
+      8000
+    );
 
     const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
     return res.json({
@@ -166,48 +196,43 @@ app.post('/api/ai/search', rateLimit(20, 60_000), async (req, res) => {
 
 // Analytics explanation & estimated roadside demand forecast
 app.post('/api/ai/insights', rateLimit(15, 60_000), async (req, res) => {
-  try {
-    const summary = req.body?.summary;
-    if (!summary || typeof summary !== 'object') {
-      return res.status(400).json({ error: 'Analytics summary payload is required.' });
-    }
+  const summary = req.body?.summary;
+  if (!summary || typeof summary !== 'object') {
+    return res.status(400).json({ error: 'Analytics summary payload is required.' });
+  }
 
+  try {
     const ai = getGeminiClient();
     if (!ai) {
-      return res.json({
-        aiPowered: false,
-        headline: 'Deterministic Network Demand Summary (Simulated Demo Metrics)',
-        insights: [
-          'Sitabuldi and Central Avenue corridors experience peak pressure between 11:00 and 20:00; redirect two-wheelers to nearby authorized side lanes.',
-          'Facilities with stale availability (>15 min) are automatically downgraded to UNKNOWN in driver discovery to prevent wasted trips.',
-          'Expanding verified municipal and vacant-plot capacity near Metro stations reduces illegal curb parking along Wardha Road.',
-        ],
-      });
+      return res.json(buildDeterministicInsights(summary as Record<string, unknown>));
     }
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
-      input: `Analyze this SmartLane Nagpur parking network snapshot and return 3 concise, actionable operational insights: ${JSON.stringify(summary).slice(0, 3000)}`,
-      system_instruction:
-        'You are a municipal urban mobility analyst for SmartLane. Clearly state that insights are based on current platform data and simulated demonstration metrics. Never claim live government traffic feed integration or certify legal parking.',
-      store: false,
-      generation_config: { thinking_level: 'low' },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            headline: { type: 'string' },
-            insights: {
-              type: 'array',
-              items: { type: 'string' },
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: `Analyze this SmartLane Nagpur parking network snapshot and return 3 concise, actionable operational insights: ${JSON.stringify(summary).slice(0, 3000)}`,
+        system_instruction:
+          'You are a municipal urban mobility analyst for SmartLane. Clearly state that insights are based on current platform data and simulated demonstration metrics. Never claim live government traffic feed integration or certify legal parking.',
+        store: false,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              headline: { type: 'string' },
+              insights: {
+                type: 'array',
+                items: { type: 'string' },
+              },
             },
+            required: ['headline', 'insights'],
           },
-          required: ['headline', 'insights'],
         },
-      },
-    });
+      }),
+      8000
+    );
 
     const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
     return res.json({
@@ -217,7 +242,7 @@ app.post('/api/ai/insights', rateLimit(15, 60_000), async (req, res) => {
     });
   } catch (error) {
     console.error('AI insights error:', error);
-    return res.status(500).json({ error: 'Unable to generate AI insights right now.' });
+    return res.json(buildDeterministicInsights(summary as Record<string, unknown>));
   }
 });
 
@@ -284,6 +309,7 @@ app.get('/api/route', rateLimit(60, 60_000), async (req, res) => {
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

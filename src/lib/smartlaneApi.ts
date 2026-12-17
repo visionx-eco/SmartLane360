@@ -1,4 +1,6 @@
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -38,13 +40,37 @@ import {
   buildNagpurDemoFacilities,
   buildNagpurRestrictedSegments,
 } from '../data/nagpurSeed';
+import { isApprovalExpired, isWithinOperatingHours } from './availabilityEngine';
+
+export const DEMO_OPERATOR_UID = 'demo_operator_nagpur';
+export const DEMO_OPERATOR_NAME = 'Nagpur Demo Operator';
 
 function makeId(prefix: string): string {
   const rand = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
   return `${prefix}_${Date.now()}_${rand}`;
 }
 
-export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile> {
+export async function getExistingUserProfile(uid: string): Promise<UserProfile | null> {
+  const path = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    return snap.exists() ? (snap.data() as UserProfile) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export function isBootstrappedAuthorityUser(firebaseUser: User): boolean {
+  return (
+    firebaseUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
+    firebaseUser.emailVerified
+  );
+}
+
+export async function ensureUserProfile(
+  firebaseUser: User,
+  chosenRole: 'driver' | 'owner' = 'driver'
+): Promise<UserProfile> {
   const path = `users/${firebaseUser.uid}`;
   try {
     const ref = doc(db, 'users', firebaseUser.uid);
@@ -54,16 +80,14 @@ export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile
     }
 
     const now = new Date().toISOString();
-    const isAdmin =
-      firebaseUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
-      firebaseUser.emailVerified;
+    const isAdmin = isBootstrappedAuthorityUser(firebaseUser);
 
     const profile: UserProfile = {
       uid: firebaseUser.uid,
       name: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'SmartLane User',
       email: firebaseUser.email || '',
       phone: firebaseUser.phoneNumber || '',
-      role: isAdmin ? 'authority' : 'driver',
+      role: isAdmin ? 'authority' : chosenRole,
       preferredLanguage: 'en',
       createdAt: now,
       updatedAt: now,
@@ -86,6 +110,73 @@ export async function updateUserProfile(
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function authorityAssignUserRole(params: {
+  targetUid: string;
+  nextRole: 'driver' | 'owner';
+  actorUid: string;
+}): Promise<void> {
+  const path = `users/${params.targetUid}`;
+  try {
+    await updateDoc(doc(db, 'users', params.targetUid), {
+      role: params.nextRole,
+      updatedAt: new Date().toISOString(),
+    });
+    await writeAuditLog(
+      params.actorUid,
+      'authority',
+      'ASSIGN_USER_ROLE',
+      'user',
+      params.targetUid,
+      `Assigned role ${params.nextRole}`
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function authoritySetDemoFacilityAccess(params: {
+  targetOperatorUid: string;
+  grantAccess: boolean;
+  actorUid: string;
+}): Promise<number> {
+  const path = 'facilities';
+  try {
+    const demoSnap = await getDocs(
+      query(collection(db, 'facilities'), where('isDemo', '==', true), limit(30))
+    );
+    if (demoSnap.empty) {
+      throw new Error('No seeded Nagpur demonstration facilities found in Firestore. Initialize demo data first.');
+    }
+
+    const batch = writeBatch(db);
+    const isoNow = new Date().toISOString();
+    demoSnap.docs.forEach((d) => {
+      batch.update(d.ref, {
+        authorizedOperatorUids: params.grantAccess
+          ? arrayUnion(params.targetOperatorUid)
+          : arrayRemove(params.targetOperatorUid),
+        updatedAt: isoNow,
+      });
+    });
+    await batch.commit();
+
+    await writeAuditLog(
+      params.actorUid,
+      'authority',
+      params.grantAccess ? 'GRANT_DEMO_FACILITY_ACCESS' : 'REVOKE_DEMO_FACILITY_ACCESS',
+      'user',
+      params.targetOperatorUid,
+      `${params.grantAccess ? 'Granted' : 'Revoked'} delegated demo access across ${demoSnap.size} demo facilities`
+    );
+    return demoSnap.size;
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -241,6 +332,29 @@ export async function bookReservationAtomic(params: {
     updatedAt: isoNow,
   };
 
+  const existingConfirmedSnap = await getDocs(
+    query(
+      collection(db, 'reservations'),
+      where('driverId', '==', driverId),
+      where('status', '==', 'confirmed'),
+      limit(25)
+    )
+  );
+  const normalizedPlate = vehicle.plateNumber.trim().toUpperCase();
+  const duplicateActive = existingConfirmedSnap.docs.some((d) => {
+    const r = d.data() as Reservation;
+    return (
+      r.facilityId === facility.id &&
+      r.vehiclePlate.trim().toUpperCase() === normalizedPlate &&
+      Date.parse(r.validUntil) > nowMs
+    );
+  });
+  if (duplicateActive) {
+    throw new Error(
+      `Vehicle ${normalizedPlate} already has an active confirmed reservation at ${facility.name}.`
+    );
+  }
+
   try {
     await runTransaction(db, async (tx) => {
       const facSnap = await tx.get(facilityRef);
@@ -251,11 +365,28 @@ export async function bookReservationAtomic(params: {
       if (liveFacility.legalStatus !== 'approved') {
         throw new Error('Facility is not legally approved for booking.');
       }
+      if (isApprovalExpired(liveFacility.approvalValidUntil, nowMs)) {
+        throw new Error('Facility authority approval period has expired.');
+      }
       if (!liveFacility.reservationSupported) {
         throw new Error('Reservations are disabled for this facility.');
       }
       if (liveFacility.isClosed) {
         throw new Error('Facility is currently closed.');
+      }
+      if (
+        liveFacility.vehicleRestrictions &&
+        liveFacility.vehicleRestrictions.length > 0 &&
+        !liveFacility.vehicleRestrictions.includes(vehicle.vehicleType)
+      ) {
+        throw new Error(
+          `Vehicle class (${vehicle.vehicleType.replace('_', '-')}) is not permitted at ${liveFacility.name}.`
+        );
+      }
+      if (!isWithinOperatingHours(liveFacility.operatingHours, liveFacility.is24x7, arrivalTime)) {
+        throw new Error(
+          `Arrival time falls outside facility operating hours (${liveFacility.operatingHours || 'scheduled hours'}).`
+        );
       }
       if (liveFacility.temporaryFull || liveFacility.occupiedSpaces >= liveFacility.totalCapacity) {
         throw new Error('No bays remaining — atomic capacity check prevented overbooking.');
@@ -355,6 +486,7 @@ export async function validateQrPassAtomic(params: {
   qrToken: string;
   validatorUid: string;
   isAuthorityUser: boolean;
+  authorizedFacilityIds?: string[];
 }): Promise<{ reservation: Reservation; message: string }> {
   const token = params.qrToken.trim().toUpperCase();
   if (!token) throw new Error('Enter or scan a QR pass token.');
@@ -373,6 +505,22 @@ export async function validateQrPassAtomic(params: {
     const snap = await getDocs(q);
     if (!snap.empty) {
       found = snap.docs[0].data() as Reservation;
+    } else if (!params.isAuthorityUser && params.authorizedFacilityIds && params.authorizedFacilityIds.length > 0) {
+      for (let i = 0; i < params.authorizedFacilityIds.length; i += 10) {
+        const chunk = params.authorizedFacilityIds.slice(i, i + 10);
+        const delSnap = await getDocs(
+          query(
+            collection(db, 'reservations'),
+            where('facilityId', 'in', chunk),
+            where('qrToken', '==', token),
+            limit(1)
+          )
+        );
+        if (!delSnap.empty) {
+          found = delSnap.docs[0].data() as Reservation;
+          break;
+        }
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -722,32 +870,63 @@ export async function resolveComplaint(
   }
 }
 
-export async function seedNagpurDemoNetwork(authorityUid: string, authorityName: string): Promise<number> {
-  const facilities = buildNagpurDemoFacilities(authorityUid, authorityName);
+export interface SeedNetworkResult {
+  addedFacilities: number;
+  skippedFacilities: number;
+  addedSegments: number;
+  addedVerifications: number;
+}
+
+export async function seedNagpurDemoNetwork(
+  authorityUid: string,
+  authorityName: string
+): Promise<SeedNetworkResult> {
+  // Demo facilities intentionally belong to a dedicated synthetic demo operator UID
+  // so the Authority account does not automatically become an Operator of demo lots.
+  const facilities = buildNagpurDemoFacilities(DEMO_OPERATOR_UID, DEMO_OPERATOR_NAME);
   const segments = buildNagpurRestrictedSegments(authorityUid);
-  const verifications = buildDemoVerificationRecords(authorityUid, authorityName, authorityUid);
+  const verifications = buildDemoVerificationRecords(authorityUid, authorityName, DEMO_OPERATOR_UID);
 
   try {
+    const [facExists, segExists, verExists] = await Promise.all([
+      Promise.all(facilities.map((f) => getDoc(doc(db, 'facilities', f.id)).then((s) => s.exists()))),
+      Promise.all(segments.map((s) => getDoc(doc(db, 'restrictedSegments', s.id)).then((d) => d.exists()))),
+      Promise.all(verifications.map((v) => getDoc(doc(db, 'verificationRecords', v.id)).then((d) => d.exists()))),
+    ]);
+
+    const missingFacilities = facilities.filter((_, idx) => !facExists[idx]);
+    const missingSegments = segments.filter((_, idx) => !segExists[idx]);
+    const missingVerifications = verifications.filter((_, idx) => !verExists[idx]);
+
     const batch = writeBatch(db);
-    facilities.forEach((f) => {
+    missingFacilities.forEach((f) => {
       batch.set(doc(db, 'facilities', f.id), f);
     });
-    segments.forEach((s) => {
+    missingSegments.forEach((s) => {
       batch.set(doc(db, 'restrictedSegments', s.id), s);
     });
-    verifications.forEach((v) => {
+    missingVerifications.forEach((v) => {
       batch.set(doc(db, 'verificationRecords', v.id), v);
     });
-    await batch.commit();
-    await writeAuditLog(
-      authorityUid,
-      'authority',
-      'SEED_NAGPUR_DEMO_NETWORK',
-      'system',
-      'nagpur_demo',
-      `Seeded ${facilities.length} facilities, ${segments.length} restricted segments`
-    );
-    return facilities.length;
+
+    if (missingFacilities.length > 0 || missingSegments.length > 0 || missingVerifications.length > 0) {
+      await batch.commit();
+      await writeAuditLog(
+        authorityUid,
+        'authority',
+        'SEED_NAGPUR_DEMO_NETWORK',
+        'system',
+        'nagpur_demo',
+        `Added ${missingFacilities.length} missing facilities (${facilities.length - missingFacilities.length} existing preserved), ${missingSegments.length} segments, ${missingVerifications.length} verifications`
+      );
+    }
+
+    return {
+      addedFacilities: missingFacilities.length,
+      skippedFacilities: facilities.length - missingFacilities.length,
+      addedSegments: missingSegments.length,
+      addedVerifications: missingVerifications.length,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'facilities');
   }

@@ -143,6 +143,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
 
     const q = searchTerm.trim().toLowerCase();
     const filtered = evaluated.filter((f) => {
+      if (f.isApprovalExpired) return false;
       if (selectedCategory !== 'all' && f.category !== selectedCategory) return false;
       if (!f.eligibleForVehicle) return false;
       if (f.distanceKm > maxDistanceKm) return false;
@@ -275,7 +276,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
     if (isDemoPreviewOnly) {
       setFeedback({
         type: 'error',
-        text: 'Sign in as Authority and initialize the Nagpur Demo Network to persist live bookings in Firestore.',
+        text: 'Preview Mode: live Firestore database is not seeded yet. An Authority account must initialize the Nagpur Demo Network before live bookings can be persisted.',
       });
       return;
     }
@@ -767,7 +768,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
                         <div>
                           <span className="text-slate-500 block">Available / Total</span>
                           <span className="font-bold text-slate-900 tabular-nums">
@@ -801,6 +802,12 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                         <div>
                           <strong>Source:</strong> {SOURCE_LABELS[selectedFacility.availabilitySource]} · Updated{' '}
                           {formatMinutesAgo(selectedFacility.minutesSinceUpdate)}
+                        </div>
+                        <div>
+                          <strong>Permitted Vehicles:</strong>{' '}
+                          {(selectedFacility.vehicleRestrictions || ['two_wheeler', 'car', 'other'])
+                            .map((v) => v.replace('_', '-'))
+                            .join(', ')}
                         </div>
                         {selectedFacility.entryExitRestrictions && (
                           <div>
@@ -1002,33 +1009,40 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-200">
-              {reservations.map((res) => (
-                <div key={res.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-900">
-                        {res.facilityName || res.facilityId}
-                      </span>
-                      <span className="text-xs font-mono text-slate-500">{res.qrToken}</span>
+              {reservations.map((res) => {
+                const isWindowExpired =
+                  res.status === 'confirmed' && Date.now() > Date.parse(res.validUntil);
+                const displayStatus = isWindowExpired ? 'EXPIRED (WINDOW CLOSED)' : res.status.toUpperCase();
+                return (
+                  <div key={res.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-900">
+                          {res.facilityName || res.facilityId}
+                        </span>
+                        <span className="text-xs font-mono text-slate-500">{res.qrToken}</span>
+                      </div>
+                      <div className="text-xs text-slate-600 flex flex-wrap gap-2">
+                        <span>Plate: {res.vehiclePlate}</span>
+                        <span>·</span>
+                        <span className={isWindowExpired ? 'text-rose-700 font-semibold' : ''}>
+                          Status: {displayStatus}
+                        </span>
+                        <span>·</span>
+                        <span className="tabular-nums">Duration: {res.durationHours}h (INR {res.estimatedFeeInr ?? 0})</span>
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-600 flex flex-wrap gap-2">
-                      <span>Plate: {res.vehiclePlate}</span>
-                      <span>·</span>
-                      <span>Status: {res.status.toUpperCase()}</span>
-                      <span>·</span>
-                      <span className="tabular-nums">Duration: {res.durationHours}h (INR {res.estimatedFeeInr ?? 0})</span>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenQrPass(res)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 self-start sm:self-auto shrink-0"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      Open QR Pass
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenQrPass(res)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 self-start sm:self-auto shrink-0"
-                  >
-                    <QrCode className="w-3.5 h-3.5" />
-                    Open QR Pass
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -119,32 +119,41 @@ export const RoadsideIntelligenceView: React.FC<RoadsideIntelligenceViewProps> =
               </div>
 
               {selected.baySummary && selected.baySummary.length > 0 ? (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs">
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-slate-800">
-                      Individual Bay Telemetry ({SOURCE_LABELS[selected.availabilitySource]})
+                      Sample Bay Telemetry ({selected.baySummary.length} of {selected.totalCapacity} bays displayed ·{' '}
+                      {SOURCE_LABELS[selected.availabilitySource]})
                     </span>
                     <span className="text-slate-500">Uncertain readings (&lt;50%) excluded from FREE count</span>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {selected.baySummary.map((bay) => (
-                      <div
-                        key={bay.bayCode}
-                        className={`rounded-lg border p-2.5 text-xs ${
-                          bay.status === 'free'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                            : bay.status === 'occupied'
-                            ? 'bg-slate-100 border-slate-200 text-slate-800'
-                            : 'bg-amber-50 border-amber-200 text-amber-900'
-                        }`}
-                      >
-                        <div className="font-mono font-bold">{bay.bayCode}</div>
-                        <div className="mt-0.5 capitalize">
-                          {bay.status} · <span className="tabular-nums">{bay.confidence}%</span>
+                    {selected.baySummary.map((bay) => {
+                      const effectiveStatus = selected.isStale ? 'stale' : bay.status;
+                      return (
+                        <div
+                          key={bay.bayCode}
+                          className={`rounded-lg border p-2.5 text-xs ${
+                            effectiveStatus === 'free'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : effectiveStatus === 'occupied'
+                              ? 'bg-slate-100 border-slate-200 text-slate-800'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          <div className="font-mono font-bold">{bay.bayCode}</div>
+                          <div className="mt-0.5 capitalize">
+                            {effectiveStatus === 'stale' ? 'UNKNOWN (stale)' : bay.status} ·{' '}
+                            <span className="tabular-nums">{bay.confidence}%</span>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
+                  <p className="text-[11px] text-slate-500">
+                    Facility total ({selected.availabilityState === 'UNKNOWN' ? 'Unknown' : `${selected.availableSpaces} available`} of{' '}
+                    {selected.totalCapacity} marked bays) reflects the full corridor count; hardware curb sensors are not connected in browser runtime.
+                  </p>
                 </div>
               ) : (
                 <p className="text-xs text-slate-500">

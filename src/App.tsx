@@ -12,16 +12,23 @@ import {
 } from './lib/firebase';
 import {
   addVehicle,
+  authorityAssignUserRole,
+  authoritySetDemoFacilityAccess,
   authorityVerifyFacility,
   bookReservationAtomic,
   cancelReservationAtomic,
   createRestrictedSegment,
+  DEMO_OPERATOR_NAME,
+  DEMO_OPERATOR_UID,
   ensureUserProfile,
+  getExistingUserProfile,
+  isBootstrappedAuthorityUser,
   markNotificationRead,
   registerOwnerFacility,
   removeVehicle,
   resolveComplaint,
   seedNagpurDemoNetwork,
+  SeedNetworkResult,
   submitComplaint,
   updateOwnerOccupancy,
   updateUserProfile,
@@ -35,6 +42,7 @@ import {
   AppNotification,
   AuditLog,
   Complaint,
+  DataSourceMode,
   OccupancyLog,
   ParkingFacility,
   Reservation,
@@ -62,31 +70,84 @@ type ActiveSection =
   | 'analytics'
   | 'notifications';
 
+const SECTION_HASHES: Record<ActiveSection, string> = {
+  home: '#overview',
+  discover: '#discover',
+  roadside: '#roadside',
+  owner: '#operator',
+  authority: '#authority',
+  analytics: '#analytics',
+  notifications: '#alerts',
+};
+
+function parseSectionFromLocation(): ActiveSection {
+  if (typeof window === 'undefined') return 'home';
+  const token = (window.location.hash || window.location.pathname || '').toLowerCase();
+  if (token.includes('discover')) return 'discover';
+  if (token.includes('roadside')) return 'roadside';
+  if (token.includes('operator') || token.includes('owner')) return 'owner';
+  if (token.includes('authority') || token.includes('admin')) return 'authority';
+  if (token.includes('analytics')) return 'analytics';
+  if (token.includes('alert') || token.includes('notification') || token.includes('setting')) {
+    return 'notifications';
+  }
+  return 'home';
+}
+
 export default function App() {
-  const [section, setSection] = useState<ActiveSection>('home');
+  const [section, setSectionState] = useState<ActiveSection>(() => parseSectionFromLocation());
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [pendingOnboardingUser, setPendingOnboardingUser] = useState<User | null>(null);
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [dbError, setDbError] = useState<string | null>(null);
 
   const [publicFacilities, setPublicFacilities] = useState<ParkingFacility[]>([]);
-  const [ownedFacilities, setOwnedFacilities] = useState<ParkingFacility[]>([]);
+  const [directOwnedFacilities, setDirectOwnedFacilities] = useState<ParkingFacility[]>([]);
+  const [delegatedFacilities, setDelegatedFacilities] = useState<ParkingFacility[]>([]);
   const [allAdminFacilities, setAllAdminFacilities] = useState<ParkingFacility[]>([]);
+  const [adminFacilitiesLoaded, setAdminFacilitiesLoaded] = useState(false);
   const [facilitiesLoaded, setFacilitiesLoaded] = useState(false);
 
   const [restrictedSegments, setRestrictedSegments] = useState<RestrictedSegment[]>([]);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [driverReservations, setDriverReservations] = useState<Reservation[]>([]);
-  const [ownerReservations, setOwnerReservations] = useState<Reservation[]>([]);
-  const [occupancyLogs, setOccupancyLogs] = useState<OccupancyLog[]>([]);
+  const [directOwnerReservations, setDirectOwnerReservations] = useState<Reservation[]>([]);
+  const [delegatedResByFac, setDelegatedResByFac] = useState<Record<string, Reservation[]>>({});
+  const [directOccupancyLogs, setDirectOccupancyLogs] = useState<OccupancyLog[]>([]);
+  const [delegatedLogsByFac, setDelegatedLogsByFac] = useState<Record<string, OccupancyLog[]>>({});
   const [verificationRecords, setVerificationRecords] = useState<VerificationRecord[]>([]);
   const [complaints, setComplaints] = useState<Complaint[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [managedUsers, setManagedUsers] = useState<UserProfile[]>([]);
 
   const [freshnessLimitMin, setFreshnessLimitMin] = useState<number>(DEFAULT_FRESHNESS_LIMIT_MIN);
   const [activeQrReservation, setActiveQrReservation] = useState<Reservation | null>(null);
   const [seedingBusy, setSeedingBusy] = useState(false);
+  const [seedSummaryMsg, setSeedSummaryMsg] = useState<string | null>(null);
+
+  const setSection = (next: ActiveSection) => {
+    setSectionState(next);
+    if (typeof window !== 'undefined') {
+      const targetHash = SECTION_HASHES[next];
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(null, '', targetHash);
+      }
+    }
+  };
+
+  useEffect(() => {
+    const onHashChange = () => setSectionState(parseSectionFromLocation());
+    window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('popstate', onHashChange);
+    };
+  }, []);
 
   // Startup connection test & auth listener
   useEffect(() => {
@@ -95,14 +156,26 @@ export default function App() {
       setFirebaseUser(user);
       if (user) {
         try {
-          const profile = await ensureUserProfile(user);
-          setUserProfile(profile);
+          const existing = await getExistingUserProfile(user.uid);
+          if (existing) {
+            setUserProfile(existing);
+            setPendingOnboardingUser(null);
+          } else if (isBootstrappedAuthorityUser(user)) {
+            const adminProfile = await ensureUserProfile(user);
+            setUserProfile(adminProfile);
+            setPendingOnboardingUser(null);
+          } else {
+            // Require explicit non-privileged role choice (Driver vs Parking Operator)
+            setUserProfile(null);
+            setPendingOnboardingUser(user);
+          }
           setAuthError(null);
         } catch (err) {
           setAuthError(err instanceof Error ? err.message : 'Unable to load user profile.');
         }
       } else {
         setUserProfile(null);
+        setPendingOnboardingUser(null);
       }
       setAuthReady(true);
     });
@@ -121,8 +194,13 @@ export default function App() {
       (snap) => {
         setPublicFacilities(snap.docs.map((d) => d.data() as ParkingFacility));
         setFacilitiesLoaded(true);
+        setDbError(null);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'facilities')
+      (err) => {
+        setDbError('Unable to read live Firestore parking facilities. Check Firestore connection or security rules.');
+        setFacilitiesLoaded(true);
+        console.error('Firestore facilities listener error:', err);
+      }
     );
 
     const qRest = query(collection(db, 'restrictedSegments'), limit(50));
@@ -131,7 +209,9 @@ export default function App() {
       (snap) => {
         setRestrictedSegments(snap.docs.map((d) => d.data() as RestrictedSegment));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'restrictedSegments')
+      (err) => {
+        console.error('Firestore restrictedSegments listener error:', err);
+      }
     );
 
     return () => {
@@ -143,16 +223,21 @@ export default function App() {
   // Authenticated user-scoped listeners
   useEffect(() => {
     if (!authReady || !firebaseUser || !userProfile) {
-      setOwnedFacilities([]);
+      setDirectOwnedFacilities([]);
+      setDelegatedFacilities([]);
       setAllAdminFacilities([]);
+      setAdminFacilitiesLoaded(false);
       setVehicles([]);
       setDriverReservations([]);
-      setOwnerReservations([]);
-      setOccupancyLogs([]);
+      setDirectOwnerReservations([]);
+      setDelegatedResByFac({});
+      setDirectOccupancyLogs([]);
+      setDelegatedLogsByFac({});
       setVerificationRecords([]);
       setComplaints([]);
       setNotifications([]);
       setAuditLogs([]);
+      setManagedUsers([]);
       return;
     }
 
@@ -164,7 +249,10 @@ export default function App() {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'facilities'), limit(100)),
-          (snap) => setAllAdminFacilities(snap.docs.map((d) => d.data() as ParkingFacility)),
+          (snap) => {
+            setAllAdminFacilities(snap.docs.map((d) => d.data() as ParkingFacility));
+            setAdminFacilitiesLoaded(true);
+          },
           (err) => handleFirestoreError(err, OperationType.LIST, 'facilities')
         )
       );
@@ -175,14 +263,37 @@ export default function App() {
           (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs')
         )
       );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(100)),
+          (snap) => setManagedUsers(snap.docs.map((d) => d.data() as UserProfile)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+        )
+      );
     } else {
+      setAdminFacilitiesLoaded(true);
       unsubs.push(
         onSnapshot(
           query(collection(db, 'facilities'), where('ownerId', '==', uid), limit(50)),
-          (snap) => setOwnedFacilities(snap.docs.map((d) => d.data() as ParkingFacility)),
+          (snap) => setDirectOwnedFacilities(snap.docs.map((d) => d.data() as ParkingFacility)),
           (err) => handleFirestoreError(err, OperationType.LIST, 'facilities')
         )
       );
+      if (userProfile.role === 'owner') {
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, 'facilities'),
+              where('authorizedOperatorUids', 'array-contains', uid),
+              limit(30)
+            ),
+            (snap) => setDelegatedFacilities(snap.docs.map((d) => d.data() as ParkingFacility)),
+            (err) => handleFirestoreError(err, OperationType.LIST, 'facilities')
+          )
+        );
+      } else {
+        setDelegatedFacilities([]);
+      }
     }
 
     unsubs.push(
@@ -210,7 +321,7 @@ export default function App() {
       onSnapshot(
         query(collection(db, 'reservations'), where('facilityOwnerId', '==', uid), limit(50)),
         (snap) =>
-          setOwnerReservations(
+          setDirectOwnerReservations(
             snap.docs
               .map((d) => d.data() as Reservation)
               .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -225,7 +336,7 @@ export default function App() {
           ? query(collection(db, 'occupancyLogs'), limit(50))
           : query(collection(db, 'occupancyLogs'), where('facilityOwnerId', '==', uid), limit(50)),
         (snap) =>
-          setOccupancyLogs(
+          setDirectOccupancyLogs(
             snap.docs
               .map((d) => d.data() as OccupancyLog)
               .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -282,22 +393,98 @@ export default function App() {
     };
   }, [authReady, firebaseUser?.uid, userProfile?.role]);
 
+  const delegatedFacilityIds = useMemo(
+    () => delegatedFacilities.map((f) => f.id).sort(),
+    [delegatedFacilities]
+  );
+  const delegatedIdsKey = delegatedFacilityIds.join(',');
+
+  // Delegated operator listeners for reservations & occupancyLogs (1 facilityId per listener to respect Firestore get() budget)
+  useEffect(() => {
+    if (!authReady || !firebaseUser || userProfile?.role !== 'owner' || delegatedFacilityIds.length === 0) {
+      setDelegatedResByFac({});
+      setDelegatedLogsByFac({});
+      return;
+    }
+
+    const unsubs: Array<() => void> = [];
+    delegatedFacilityIds.forEach((fid) => {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'reservations'), where('facilityId', '==', fid), limit(25)),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as Reservation);
+            setDelegatedResByFac((prev) => ({ ...prev, [fid]: list }));
+          },
+          (err) => console.warn(`Delegated reservations listener skipped for ${fid}:`, err)
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'occupancyLogs'), where('facilityId', '==', fid), limit(25)),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as OccupancyLog);
+            setDelegatedLogsByFac((prev) => ({ ...prev, [fid]: list }));
+          },
+          (err) => console.warn(`Delegated occupancyLogs listener skipped for ${fid}:`, err)
+        )
+      );
+    });
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, firebaseUser?.uid, userProfile?.role, delegatedIdsKey]);
+
+  const ownedFacilities = useMemo(() => {
+    const map = new Map<string, ParkingFacility>();
+    directOwnedFacilities.forEach((f) => map.set(f.id, f));
+    delegatedFacilities.forEach((f) => map.set(f.id, f));
+    return Array.from(map.values());
+  }, [directOwnedFacilities, delegatedFacilities]);
+
+  const ownerReservations = useMemo(() => {
+    const map = new Map<string, Reservation>();
+    directOwnerReservations.forEach((r) => map.set(r.id, r));
+    Object.values(delegatedResByFac)
+      .flat()
+      .forEach((r) => map.set(r.id, r));
+    return Array.from(map.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [directOwnerReservations, delegatedResByFac]);
+
+  const occupancyLogs = useMemo(() => {
+    const map = new Map<string, OccupancyLog>();
+    directOccupancyLogs.forEach((l) => map.set(l.id, l));
+    Object.values(delegatedLogsByFac)
+      .flat()
+      .forEach((l) => map.set(l.id, l));
+    return Array.from(map.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [directOccupancyLogs, delegatedLogsByFac]);
+
   // Merge Firestore facilities, falling back to read-only demo preview ONLY when DB is unseeded
   const dbFacilities = useMemo(() => {
-    if (userProfile?.role === 'authority' && allAdminFacilities.length > 0) {
+    if (userProfile?.role === 'authority' && adminFacilitiesLoaded && allAdminFacilities.length > 0) {
       return allAdminFacilities;
     }
     const map = new Map<string, ParkingFacility>();
     publicFacilities.forEach((f) => map.set(f.id, f));
     ownedFacilities.forEach((f) => map.set(f.id, f));
     return Array.from(map.values());
-  }, [publicFacilities, ownedFacilities, allAdminFacilities, userProfile?.role]);
+  }, [publicFacilities, ownedFacilities, allAdminFacilities, adminFacilitiesLoaded, userProfile?.role]);
 
-  const isDemoPreviewOnly = facilitiesLoaded && dbFacilities.length === 0;
+  const dataMode: DataSourceMode = useMemo(() => {
+    if (dbError) return 'error';
+    if (!facilitiesLoaded) return 'loading';
+    if (dbFacilities.length === 0) return 'uninitialized_preview';
+    const allDemo = dbFacilities.every((f) => f.isDemo);
+    return allDemo ? 'live_seeded' : 'live_custom';
+  }, [dbError, facilitiesLoaded, dbFacilities]);
+
+  const isDemoPreviewOnly = dataMode === 'uninitialized_preview';
 
   const effectiveFacilities = useMemo(() => {
     if (!isDemoPreviewOnly) return dbFacilities;
-    return buildNagpurDemoFacilities('demo_authority', 'Nagpur Demo Operator');
+    return buildNagpurDemoFacilities(DEMO_OPERATOR_UID, DEMO_OPERATOR_NAME);
   }, [dbFacilities, isDemoPreviewOnly]);
 
   const effectiveRestrictedSegments = useMemo(() => {
@@ -321,19 +508,54 @@ export default function App() {
     }
   };
 
+  const handleCompleteOnboarding = async (chosenRole: 'driver' | 'owner') => {
+    if (!pendingOnboardingUser) return;
+    setOnboardingBusy(true);
+    try {
+      const created = await ensureUserProfile(pendingOnboardingUser, chosenRole);
+      setUserProfile(created);
+      setPendingOnboardingUser(null);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to save selected account role.');
+    } finally {
+      setOnboardingBusy(false);
+    }
+  };
+
   const handleSignOut = async () => {
     await signOut(auth);
   };
 
-  const handleSeedDemo = async () => {
-    if (!firebaseUser || !userProfile) return 0;
+  const handleSeedDemo = async (): Promise<SeedNetworkResult> => {
+    if (!firebaseUser || !userProfile) {
+      return { addedFacilities: 0, skippedFacilities: 0, addedSegments: 0, addedVerifications: 0 };
+    }
     setSeedingBusy(true);
+    setSeedSummaryMsg(null);
     try {
-      return await seedNagpurDemoNetwork(firebaseUser.uid, userProfile.name);
+      const res = await seedNagpurDemoNetwork(firebaseUser.uid, userProfile.name);
+      setSeedSummaryMsg(
+        res.addedFacilities === 0 && res.addedSegments === 0
+          ? `All ${res.skippedFacilities} Nagpur demo facilities already exist in Firestore; existing operational records were preserved.`
+          : `Initialized ${res.addedFacilities} missing demo facilities and ${res.addedSegments} restricted segments into live Firestore.`
+      );
+      return res;
     } finally {
       setSeedingBusy(false);
     }
   };
+
+  const navItems: Array<{ id: ActiveSection; label: string; mobileLabel: string }> = [
+    { id: 'home', label: 'Overview', mobileLabel: 'Overview' },
+    { id: 'discover', label: 'Find Parking', mobileLabel: 'Discover' },
+    { id: 'roadside', label: 'Roadside Bays', mobileLabel: 'Roadside' },
+    ...(userProfile?.role === 'owner'
+      ? [{ id: 'owner' as const, label: 'Operator', mobileLabel: 'Operator' }]
+      : []),
+    ...(userProfile?.role === 'authority'
+      ? [{ id: 'authority' as const, label: 'Authority', mobileLabel: 'Authority' }]
+      : []),
+  ];
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 overflow-x-hidden">
@@ -349,17 +571,11 @@ export default function App() {
           </button>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            {[
-              { id: 'home', label: 'Overview' },
-              { id: 'discover', label: 'Find Parking' },
-              { id: 'roadside', label: 'Roadside Bays' },
-              { id: 'owner', label: 'Operator' },
-              { id: 'authority', label: 'Authority' },
-            ].map((item) => (
+            {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setSection(item.id as ActiveSection)}
+                onClick={() => setSection(item.id)}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
                   section === item.id
                     ? 'text-emerald-700 font-semibold border-b-2 border-emerald-600'
@@ -399,22 +615,16 @@ export default function App() {
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <div className="flex md:hidden flex-wrap items-center gap-1">
-                {[
-                  { id: 'home', label: 'Overview' },
-                  { id: 'discover', label: 'Discover' },
-                  { id: 'roadside', label: 'Roadside' },
-                  { id: 'owner', label: 'Operator' },
-                  { id: 'authority', label: 'Authority' },
-                ].map((item) => (
+                {navItems.map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setSection(item.id as ActiveSection)}
+                    onClick={() => setSection(item.id)}
                     className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap ${
                       section === item.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    {item.label}
+                    {item.mobileLabel}
                   </button>
                 ))}
               </div>
@@ -462,13 +672,28 @@ export default function App() {
           </div>
         )}
 
-        {isDemoPreviewOnly && (
+        {dbError && (
+          <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs">
+            <strong>Database Status:</strong> {dbError}
+          </div>
+        )}
+
+        {seedSummaryMsg && (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-4 py-3 text-xs flex items-center justify-between gap-2">
+            <span>{seedSummaryMsg}</span>
+            <button type="button" onClick={() => setSeedSummaryMsg(null)} className="underline shrink-0">
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {dataMode === 'uninitialized_preview' && (
           <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
             <div>
-              <strong>Nagpur Demo Network (Preview Mode):</strong> Database is not seeded yet, so read-only demo facilities are shown.{' '}
+              <strong>Nagpur Demo Network (Preview Mode · DB Not Initialized):</strong> Live Firestore has no seeded facilities yet, so read-only simulated demo facilities are displayed.{' '}
               {userProfile?.role === 'authority'
-                ? 'Click "Initialize Firestore Demo Data" to write all 6 categories into live Firestore.'
-                : 'Sign in with an Authority account to initialize live Firestore records for reservations and occupancy updates.'}
+                ? 'Click "Initialize Firestore Demo Data" to safely insert missing Nagpur demo records into Firestore.'
+                : 'Sign in with an Authority account to initialize live Firestore records for bookings and occupancy updates.'}
             </div>
             {userProfile?.role === 'authority' && (
               <button
@@ -477,9 +702,18 @@ export default function App() {
                 onClick={handleSeedDemo}
                 className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg whitespace-nowrap shrink-0"
               >
-                {seedingBusy ? 'Seeding...' : 'Initialize Firestore Demo Data'}
+                {seedingBusy ? 'Initializing...' : 'Initialize Firestore Demo Data'}
               </button>
             )}
+          </div>
+        )}
+
+        {dataMode === 'live_seeded' && (
+          <div className="bg-slate-100 border border-slate-200 rounded-xl px-4 py-2.5 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Live Firestore Connected:</strong> Displaying seeded Nagpur demonstration records (explicitly marked SIMULATED).
+            </span>
+            <span className="font-mono text-[11px] text-slate-500">DATABASE INITIALIZED</span>
           </div>
         )}
 
@@ -568,6 +802,7 @@ export default function App() {
                 qrToken,
                 validatorUid: firebaseUser.uid,
                 isAuthorityUser: userProfile.role === 'authority',
+                authorizedFacilityIds: delegatedFacilityIds,
               });
             }}
           />
@@ -581,7 +816,21 @@ export default function App() {
             restrictedSegments={effectiveRestrictedSegments}
             complaints={complaints}
             auditLogs={auditLogs}
+            managedUsers={managedUsers}
+            dataMode={dataMode}
             onSeedDemoNetwork={handleSeedDemo}
+            onAssignUserRole={async (targetUid, nextRole) => {
+              if (!firebaseUser) throw new Error('Authority sign-in required.');
+              await authorityAssignUserRole({ targetUid, nextRole, actorUid: firebaseUser.uid });
+            }}
+            onSetDemoFacilityAccess={async (targetOperatorUid, grantAccess) => {
+              if (!firebaseUser) throw new Error('Authority sign-in required.');
+              return authoritySetDemoFacilityAccess({
+                targetOperatorUid,
+                grantAccess,
+                actorUid: firebaseUser.uid,
+              });
+            }}
             onVerifyFacility={async (params) => {
               if (!firebaseUser || !userProfile) throw new Error('Authority sign-in required.');
               await authorityVerifyFacility({
@@ -608,6 +857,7 @@ export default function App() {
               new Map([...driverReservations, ...ownerReservations].map((r) => [r.id, r])).values()
             )}
             freshnessLimitMin={freshnessLimitMin}
+            dataMode={dataMode}
           />
         )}
 
@@ -634,6 +884,41 @@ export default function App() {
           <div>Nagpur demonstration dataset simulated; not an official municipal partnership.</div>
         </div>
       </footer>
+
+      {pendingOnboardingUser && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
+            <h2 className="text-lg font-bold text-slate-900">Select Your SmartLane Account Type</h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Signed in as <strong>{pendingOnboardingUser.email}</strong>. Choose whether you are joining as a Driver or a Parking Facility Operator. Administrator / Authority privileges cannot be self-assigned.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+              <button
+                type="button"
+                disabled={onboardingBusy}
+                onClick={() => handleCompleteOnboarding('driver')}
+                className="p-4 rounded-xl border border-slate-200 hover:border-emerald-600 hover:bg-emerald-50/40 transition-colors space-y-1"
+              >
+                <div className="text-sm font-bold text-slate-900">Driver</div>
+                <div className="text-xs text-slate-600">
+                  Discover legal parking, navigate to entrances, save vehicles, and book QR passes.
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={onboardingBusy}
+                onClick={() => handleCompleteOnboarding('owner')}
+                className="p-4 rounded-xl border border-slate-200 hover:border-emerald-600 hover:bg-emerald-50/40 transition-colors space-y-1"
+              >
+                <div className="text-sm font-bold text-slate-900">Parking Operator</div>
+                <div className="text-xs text-slate-600">
+                  Register parking lots for authority verification, manage occupancy, and scan QR passes.
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {activeQrReservation && (
         <QrPassModal

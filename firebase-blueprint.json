@@ -52,6 +52,7 @@
         },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerName": { "type": "string", "maxLength": 120 },
+        "authorizedOperatorUids": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
         "contactPhone": { "type": "string", "maxLength": 32 },
         "address": { "type": "string", "minLength": 3, "maxLength": 240 },
         "area": { "type": "string", "maxLength": 80 },
