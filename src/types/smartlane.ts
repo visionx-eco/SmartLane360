@@ -1,0 +1,230 @@
+export type UserRole = 'driver' | 'owner' | 'authority';
+
+export type VehicleType = 'two_wheeler' | 'car' | 'other';
+
+export type ParkingCategory =
+  | 'side_lane'
+  | 'municipal_lot'
+  | 'commercial_building'
+  | 'vacant_plot'
+  | 'roadside_bay'
+  | 'private_institutional';
+
+export type LegalStatus =
+  | 'draft'
+  | 'submitted'
+  | 'under_review'
+  | 'approved'
+  | 'rejected'
+  | 'suspended';
+
+export type AvailabilityState = 'FREE' | 'LIMITED' | 'FULL' | 'UNKNOWN' | 'CLOSED';
+
+export type AvailabilitySource =
+  | 'cctv_cv'
+  | 'bay_sensors'
+  | 'gate_counter'
+  | 'owner_manual'
+  | 'driver_report'
+  | 'simulated_demo';
+
+export interface BayReading {
+  bayCode: string;
+  status: 'free' | 'occupied' | 'uncertain';
+  confidence: number;
+  vehicleType: VehicleType;
+}
+
+export interface UserProfile {
+  uid: string;
+  name: string;
+  email: string;
+  phone?: string;
+  role: UserRole;
+  preferredLanguage?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Vehicle {
+  id: string;
+  ownerId: string;
+  plateNumber: string;
+  vehicleType: VehicleType;
+  label: string;
+  isDefault?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ParkingFacility {
+  id: string;
+  name: string;
+  category: ParkingCategory;
+  ownerId: string;
+  ownerName?: string;
+  contactPhone?: string;
+  address: string;
+  area?: string;
+  roadName?: string;
+  roadSide?: string;
+  lat: number;
+  lng: number;
+  entranceLat: number;
+  entranceLng: number;
+  imageUrl?: string;
+  totalCapacity: number;
+  occupiedSpaces: number;
+  capacityByType?: {
+    two_wheeler: number;
+    car: number;
+    other: number;
+  };
+  vehicleRestrictions?: VehicleType[];
+  operatingHours?: string;
+  is24x7?: boolean;
+  hourlyRateInr?: number;
+  twoWheelerRateInr?: number;
+  covered?: boolean;
+  reservationSupported?: boolean;
+  amenities?: string[];
+  entryExitRestrictions?: string;
+  legalStatus: LegalStatus;
+  isClosed: boolean;
+  temporaryFull: boolean;
+  availabilitySource: AvailabilitySource;
+  availabilityConfidence?: number;
+  lastUpdatedMs: number;
+  approvalRef?: string;
+  approvalValidUntil?: string;
+  lastReservationId?: string;
+  isDemo: boolean;
+  documentNames?: string[];
+  baySummary?: BayReading[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VerificationRecord {
+  id: string;
+  facilityId: string;
+  facilityName?: string;
+  facilityOwnerId: string;
+  authorityUid: string;
+  authorityName?: string;
+  decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked';
+  reason: string;
+  approvalRef?: string;
+  validUntil?: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export type RestrictionType =
+  | 'no_parking'
+  | 'bus_stop'
+  | 'fire_access'
+  | 'pedestrian_crossing'
+  | 'footpath'
+  | 'intersection'
+  | 'unauthorized_shoulder';
+
+export interface RestrictedSegment {
+  id: string;
+  roadName: string;
+  restrictionType: RestrictionType;
+  reason: string;
+  coordinates?: Array<{ lat: number; lng: number }>;
+  createdBy: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export interface OccupancyLog {
+  id: string;
+  facilityId: string;
+  facilityName?: string;
+  facilityOwnerId: string;
+  previousCount: number;
+  newCount: number;
+  source: string;
+  note?: string;
+  actorUid: string;
+  actorName?: string;
+  createdAt: string;
+}
+
+export type ReservationStatus = 'confirmed' | 'checked_in' | 'completed' | 'cancelled' | 'expired';
+
+export interface Reservation {
+  id: string;
+  driverId: string;
+  driverName?: string;
+  facilityId: string;
+  facilityName?: string;
+  facilityCategory?: string;
+  facilityOwnerId: string;
+  vehicleId?: string;
+  vehiclePlate: string;
+  vehicleType: VehicleType;
+  arrivalTime: string;
+  durationHours: number;
+  estimatedFeeInr?: number;
+  status: ReservationStatus;
+  qrToken: string;
+  validFrom: string;
+  validUntil: string;
+  qrUsedAt?: string | null;
+  validatedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Complaint {
+  id: string;
+  reporterId: string;
+  reporterName?: string;
+  facilityId?: string;
+  facilityName?: string;
+  category: string;
+  description: string;
+  status: 'open' | 'investigating' | 'resolved';
+  resolutionNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AppNotification {
+  id: string;
+  userId: string;
+  title: string;
+  message: string;
+  type: string;
+  relatedId?: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface AuditLog {
+  id: string;
+  actorUid: string;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details?: string;
+  createdAt: string;
+}
+
+export interface EvaluatedFacility extends ParkingFacility {
+  availabilityState: AvailabilityState;
+  availableSpaces: number;
+  isStale: boolean;
+  minutesSinceUpdate: number;
+  distanceKm: number;
+  walkingMinutes: number;
+  effectiveRateInr: number;
+  eligibleForVehicle: boolean;
+  recommendationScore: number;
+  recommendationReason: string;
+}

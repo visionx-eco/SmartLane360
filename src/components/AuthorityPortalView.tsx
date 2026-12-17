@@ -1,0 +1,596 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Database,
+  Lock,
+  ShieldCheck,
+  ShieldOff,
+} from 'lucide-react';
+import {
+  AuditLog,
+  Complaint,
+  ParkingFacility,
+  RestrictedSegment,
+  UserProfile,
+  VerificationRecord,
+} from '../types/smartlane';
+import { CATEGORY_LABELS } from '../lib/availabilityEngine';
+
+interface AuthorityPortalViewProps {
+  userProfile: UserProfile | null;
+  facilities: ParkingFacility[];
+  verificationRecords: VerificationRecord[];
+  restrictedSegments: RestrictedSegment[];
+  complaints: Complaint[];
+  auditLogs: AuditLog[];
+  onSeedDemoNetwork: () => Promise<number>;
+  onVerifyFacility: (params: {
+    facility: ParkingFacility;
+    decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked';
+    reason: string;
+    approvalRef?: string;
+    validUntil?: string;
+  }) => Promise<void>;
+  onCreateRestrictedSegment: (params: {
+    roadName: string;
+    restrictionType: RestrictedSegment['restrictionType'];
+    reason: string;
+    coordinates: Array<{ lat: number; lng: number }>;
+  }) => Promise<void>;
+  onResolveComplaint: (complaintId: string, status: 'investigating' | 'resolved', note: string) => Promise<void>;
+}
+
+export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
+  userProfile,
+  facilities,
+  verificationRecords,
+  restrictedSegments,
+  complaints,
+  auditLogs,
+  onSeedDemoNetwork,
+  onVerifyFacility,
+  onCreateRestrictedSegment,
+  onResolveComplaint,
+}) => {
+  const [tab, setTab] = useState<'verification' | 'restricted' | 'complaints' | 'audit'>('verification');
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [reason, setReason] = useState('');
+  const [approvalRef, setApprovalRef] = useState('DEMO-NMC-2027-');
+  const [validUntil, setValidUntil] = useState('2028-03-31');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Restricted segment form
+  const [roadName, setRoadName] = useState('');
+  const [restrictionType, setRestrictionType] = useState<RestrictedSegment['restrictionType']>('no_parking');
+  const [restReason, setRestReason] = useState('');
+  const [startLat, setStartLat] = useState('21.1440');
+  const [startLng, setStartLng] = useState('79.0805');
+  const [endLat, setEndLat] = useState('21.1445');
+  const [endLng, setEndLng] = useState('79.0815');
+
+  const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
+
+  const stats = useMemo(() => {
+    const approved = facilities.filter((f) => f.legalStatus === 'approved').length;
+    const pending = facilities.filter((f) => f.legalStatus === 'submitted' || f.legalStatus === 'under_review').length;
+    const rejected = facilities.filter((f) => f.legalStatus === 'rejected').length;
+    const suspended = facilities.filter((f) => f.legalStatus === 'suspended').length;
+    const totalCap = facilities.reduce((s, f) => s + (f.legalStatus === 'approved' ? f.totalCapacity : 0), 0);
+    const totalOcc = facilities.reduce((s, f) => s + (f.legalStatus === 'approved' ? f.occupiedSpaces : 0), 0);
+    return { approved, pending, rejected, suspended, totalCap, totalOcc };
+  }, [facilities]);
+
+  if (!userProfile || userProfile.role !== 'authority') {
+    return (
+      <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-4">
+        <Lock className="w-8 h-8 text-rose-700 mx-auto" />
+        <h2 className="text-xl font-bold text-slate-900">Authority Access Required</h2>
+        <p className="text-sm text-slate-600 max-w-lg mx-auto">
+          This governance portal is restricted to verified Authority Administrator accounts. Database security rules enforce server-side role checks so drivers and facility owners cannot self-approve facilities or alter verification records.
+        </p>
+      </div>
+    );
+  }
+
+  const selectedFacility = facilities.find((f) => f.id === selectedId) || facilities[0] || null;
+
+  const handleDecision = async (decision: 'approved' | 'rejected' | 'requested_docs' | 'suspended' | 'revoked') => {
+    if (!selectedFacility) return;
+    if (reason.trim().length < 4) {
+      setNotice({ type: 'error', text: 'Enter an official verification reason before recording decision.' });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      await onVerifyFacility({
+        facility: selectedFacility,
+        decision,
+        reason: reason.trim(),
+        approvalRef: decision === 'approved' ? approvalRef.trim() : undefined,
+        validUntil: decision === 'approved' ? validUntil : undefined,
+      });
+      setReason('');
+      setNotice({
+        type: 'success',
+        text: `Recorded immutable ${decision.toUpperCase()} decision for ${selectedFacility.name}.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Verification decision failed.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSeed = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const count = await onSeedDemoNetwork();
+      setNotice({
+        type: 'success',
+        text: `Seeded ${count} Nagpur demonstration facilities, restricted zones, and demo verification records into Firestore.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Failed to seed demo network.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddRestricted = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (roadName.trim().length < 3 || restReason.trim().length < 4) return;
+    setBusy(true);
+    try {
+      await onCreateRestrictedSegment({
+        roadName: roadName.trim(),
+        restrictionType,
+        reason: restReason.trim(),
+        coordinates: [
+          { lat: Number(startLat) || 21.144, lng: Number(startLng) || 79.08 },
+          { lat: Number(endLat) || 21.145, lng: Number(endLng) || 79.081 },
+        ],
+      });
+      setRoadName('');
+      setRestReason('');
+      setNotice({ type: 'success', text: 'Added restricted road segment to live exclusion layer.' });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Failed to add restricted segment.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Authority Header */}
+      <div className="bg-slate-950 text-white rounded-2xl p-6 space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <p className="text-xs text-emerald-400 font-medium">
+              Authority Governance Portal · DEMO / SIMULATED Regulatory Workspace
+            </p>
+            <h2 className="text-2xl font-bold mt-0.5">Facility Verification & Curb Governance</h2>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleSeed}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 self-start md:self-auto"
+          >
+            <Database className="w-4 h-4" />
+            Seed / Reset Nagpur Demo Network
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-6 gap-4 border-t border-slate-800 pt-4 text-xs">
+          <div>
+            <span className="text-slate-400 block">Total Sites</span>
+            <span className="text-xl font-bold tabular-nums">{facilities.length}</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">Approved</span>
+            <span className="text-xl font-bold text-emerald-400 tabular-nums">{stats.approved}</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">Pending Review</span>
+            <span className="text-xl font-bold text-amber-400 tabular-nums">{stats.pending}</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">Rejected</span>
+            <span className="text-xl font-bold text-rose-400 tabular-nums">{stats.rejected}</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">Suspended</span>
+            <span className="text-xl font-bold text-slate-300 tabular-nums">{stats.suspended}</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">Verified Occupancy</span>
+            <span className="text-xl font-bold tabular-nums">
+              {stats.totalOcc}/{stats.totalCap}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit max-w-full">
+        {[
+          { id: 'verification', label: `Facility Verification (${facilities.length})` },
+          { id: 'restricted', label: `Restricted Roads (${restrictedSegments.length})` },
+          { id: 'complaints', label: `Complaints (${complaints.length})` },
+          { id: 'audit', label: `Audit & Decisions (${verificationRecords.length})` },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id as typeof tab)}
+            className={`px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              tab === t.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {notice && (
+        <div
+          className={`rounded-xl px-4 py-3 text-sm flex items-center justify-between gap-3 border ${
+            notice.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {notice.type === 'success' ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
+            <span>{notice.text}</span>
+          </div>
+          <button type="button" onClick={() => setNotice(null)} className="text-xs underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {tab === 'verification' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-2.5 max-h-[600px] overflow-y-auto">
+            <h3 className="text-base font-bold text-slate-900 mb-2">Submitted & Active Facilities</h3>
+            {facilities.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setSelectedId(f.id)}
+                className={`w-full text-left p-3.5 rounded-xl border transition-colors ${
+                  selectedFacility?.id === f.id
+                    ? 'border-emerald-600 bg-emerald-50/40'
+                    : 'border-slate-200 hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900 truncate">{f.name}</span>
+                  <span
+                    className={`px-2 py-0.5 text-[11px] font-semibold uppercase rounded border shrink-0 ${
+                      f.legalStatus === 'approved'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : f.legalStatus === 'rejected' || f.legalStatus === 'suspended'
+                        ? 'bg-rose-50 text-rose-800 border-rose-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}
+                  >
+                    {f.legalStatus}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-500 mt-1">
+                  {CATEGORY_LABELS[f.category]} · {f.area || 'Nagpur'} · Cap {f.totalCapacity}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            {selectedFacility ? (
+              <>
+                <div className="border-b border-slate-200 pb-4">
+                  <div className="text-xs text-slate-500">
+                    {CATEGORY_LABELS[selectedFacility.category]} · Owner: {selectedFacility.ownerName || selectedFacility.ownerId}
+                  </div>
+                  <h3 className="text-lg font-bold text-slate-900 mt-0.5">{selectedFacility.name}</h3>
+                  <p className="text-xs text-slate-600 mt-1">{selectedFacility.address}</p>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg p-3">
+                  <div>
+                    <span className="text-slate-500 block">Status</span>
+                    <span className="font-bold uppercase text-slate-900">{selectedFacility.legalStatus}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Capacity</span>
+                    <span className="font-bold text-slate-900 tabular-nums">{selectedFacility.totalCapacity}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Entrance GPS</span>
+                    <span className="font-mono text-slate-900 tabular-nums">
+                      {selectedFacility.entranceLat.toFixed(4)}, {selectedFacility.entranceLng.toFixed(4)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Origin Type</span>
+                    <span className="font-semibold text-slate-900">
+                      {selectedFacility.isDemo ? 'DEMO / SIMULATED' : 'Live Submission'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="text-xs text-slate-700 space-y-1.5">
+                  <div>
+                    <strong>Permission Documents:</strong>{' '}
+                    {selectedFacility.documentNames?.join(', ') || 'None uploaded'}
+                  </div>
+                  <div>
+                    <strong>Entry / Exit Restrictions:</strong>{' '}
+                    {selectedFacility.entryExitRestrictions || 'None specified'}
+                  </div>
+                  <div>
+                    <strong>Vehicle Classes:</strong>{' '}
+                    {selectedFacility.vehicleRestrictions?.join(', ') || 'All standard'}
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-200 pt-4 space-y-3 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Approval Reference</label>
+                      <input
+                        type="text"
+                        value={approvalRef}
+                        onChange={(e) => setApprovalRef(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Approval Valid Until</label>
+                      <input
+                        type="date"
+                        value={validUntil}
+                        onChange={(e) => setValidUntil(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Official Decision Reason *</label>
+                    <textarea
+                      rows={2}
+                      value={reason}
+                      onChange={(e) => setReason(e.target.value)}
+                      placeholder="Inspect sightline, fire clearance, and permit validity..."
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleDecision('approved')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg"
+                    >
+                      <ShieldCheck className="w-4 h-4" /> Approve
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleDecision('requested_docs')}
+                      className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-semibold rounded-lg"
+                    >
+                      Request Docs
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleDecision('rejected')}
+                      className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 font-semibold rounded-lg"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleDecision('suspended')}
+                      className="inline-flex items-center gap-1 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg"
+                    >
+                      <ShieldOff className="w-3.5 h-3.5" /> Suspend / Revoke
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm text-slate-500">No facilities found.</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'restricted' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <form onSubmit={handleAddRestricted} className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
+            <h3 className="text-base font-bold text-slate-900">Define Restricted Road Segment</h3>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">Road / Junction Name</label>
+              <input
+                type="text"
+                required
+                value={roadName}
+                onChange={(e) => setRoadName(e.target.value)}
+                placeholder="e.g. Zero Mile Signal Approach"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">Restriction Category</label>
+              <select
+                value={restrictionType}
+                onChange={(e) => setRestrictionType(e.target.value as RestrictedSegment['restrictionType'])}
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-sm"
+              >
+                <option value="no_parking">No-Parking Zone</option>
+                <option value="bus_stop">Bus Stop Bay</option>
+                <option value="fire_access">Fire & Emergency Corridor</option>
+                <option value="pedestrian_crossing">Pedestrian Crossing</option>
+                <option value="footpath">Footpath / Sidewalk</option>
+                <option value="intersection">Restricted Intersection</option>
+                <option value="unauthorized_shoulder">Unauthorized Road Shoulder</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">Reason</label>
+              <input
+                type="text"
+                required
+                value={restReason}
+                onChange={(e) => setRestReason(e.target.value)}
+                placeholder="Blocking signal sightline and transit lane"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={startLat}
+                onChange={(e) => setStartLat(e.target.value)}
+                className="px-2 py-2 border border-slate-200 rounded-lg font-mono"
+                placeholder="Start Lat"
+              />
+              <input
+                type="text"
+                value={startLng}
+                onChange={(e) => setStartLng(e.target.value)}
+                className="px-2 py-2 border border-slate-200 rounded-lg font-mono"
+                placeholder="Start Lng"
+              />
+              <input
+                type="text"
+                value={endLat}
+                onChange={(e) => setEndLat(e.target.value)}
+                className="px-2 py-2 border border-slate-200 rounded-lg font-mono"
+                placeholder="End Lat"
+              />
+              <input
+                type="text"
+                value={endLng}
+                onChange={(e) => setEndLng(e.target.value)}
+                className="px-2 py-2 border border-slate-200 rounded-lg font-mono"
+                placeholder="End Lng"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full px-4 py-2.5 bg-rose-700 hover:bg-rose-600 text-white font-semibold rounded-lg"
+            >
+              Publish Restricted Segment
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-base font-bold text-slate-900">Active Restricted Zones</h3>
+            <div className="divide-y divide-slate-200">
+              {restrictedSegments.map((s) => (
+                <div key={s.id} className="py-3 text-xs">
+                  <div className="font-semibold text-slate-900">
+                    {s.roadName} · <span className="text-rose-700 uppercase">{s.restrictionType.replace(/_/g, ' ')}</span>
+                  </div>
+                  <div className="text-slate-600 mt-0.5">{s.reason}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'complaints' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+          <h3 className="text-base font-bold text-slate-900">Driver Complaints & Signals</h3>
+          {complaints.length === 0 ? (
+            <p className="text-xs text-slate-500">No driver complaints submitted yet.</p>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {complaints.map((c) => (
+                <div key={c.id} className="py-4 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900">
+                      {c.facilityName || 'General Network'} · {c.category.replace(/_/g, ' ')}
+                    </span>
+                    <span className="uppercase font-semibold px-2 py-0.5 rounded bg-slate-100 border border-slate-200">
+                      {c.status}
+                    </span>
+                  </div>
+                  <p className="text-slate-700">{c.description}</p>
+                  {c.status !== 'resolved' && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={resolutionNotes[c.id] || ''}
+                        onChange={(e) => setResolutionNotes((prev) => ({ ...prev, [c.id]: e.target.value }))}
+                        placeholder="Resolution note..."
+                        className="flex-1 min-w-[200px] px-3 py-1.5 border border-slate-200 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onResolveComplaint(c.id, 'resolved', resolutionNotes[c.id] || 'Verified and closed')}
+                        className="px-3 py-1.5 bg-emerald-600 text-white font-semibold rounded-lg"
+                      >
+                        Mark Resolved
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'audit' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-base font-bold text-slate-900">Immutable Verification Records</h3>
+            <div className="divide-y divide-slate-200 max-h-[420px] overflow-y-auto">
+              {verificationRecords.map((v) => (
+                <div key={v.id} className="py-3 text-xs space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900">{v.facilityName || v.facilityId}</span>
+                    <span className="uppercase font-bold text-emerald-800">{v.decision}</span>
+                  </div>
+                  <p className="text-slate-600">{v.reason}</p>
+                  <div className="text-slate-400 tabular-nums">
+                    {v.authorityName || v.authorityUid} · {new Date(v.createdAt).toLocaleString()} {v.isDemo ? '· DEMO' : ''}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-base font-bold text-slate-900">System Security Audit Logs</h3>
+            <div className="divide-y divide-slate-200 max-h-[420px] overflow-y-auto">
+              {auditLogs.map((a) => (
+                <div key={a.id} className="py-2.5 text-xs">
+                  <div className="flex items-center justify-between font-mono">
+                    <span className="font-semibold text-slate-900">{a.action}</span>
+                    <span className="text-slate-500">{a.actorRole}</span>
+                  </div>
+                  <div className="text-slate-600 mt-0.5">{a.details || a.targetId}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

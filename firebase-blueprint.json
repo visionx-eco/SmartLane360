@@ -1,0 +1,308 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated platform user profile and role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["driver", "owner", "authority"] },
+        "preferredLanguage": { "type": "string", "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "email", "role", "createdAt", "updatedAt"]
+    },
+    "Vehicle": {
+      "title": "Vehicle",
+      "description": "Registered vehicle belonging to a driver.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plateNumber": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "vehicleType": { "type": "string", "enum": ["two_wheeler", "car", "other"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "plateNumber", "vehicleType", "label", "createdAt", "updatedAt"]
+    },
+    "ParkingFacility": {
+      "title": "ParkingFacility",
+      "description": "Authorized or submitted parking facility across all six SmartLane categories.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "side_lane",
+            "municipal_lot",
+            "commercial_building",
+            "vacant_plot",
+            "roadside_bay",
+            "private_institutional"
+          ]
+        },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "contactPhone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "minLength": 3, "maxLength": 240 },
+        "area": { "type": "string", "maxLength": 80 },
+        "roadName": { "type": "string", "maxLength": 120 },
+        "roadSide": { "type": "string", "maxLength": 60 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "entranceLat": { "type": "number" },
+        "entranceLng": { "type": "number" },
+        "imageUrl": { "type": "string", "maxLength": 400 },
+        "totalCapacity": { "type": "integer" },
+        "occupiedSpaces": { "type": "integer" },
+        "operatingHours": { "type": "string", "maxLength": 80 },
+        "is24x7": { "type": "boolean" },
+        "hourlyRateInr": { "type": "number" },
+        "twoWheelerRateInr": { "type": "number" },
+        "covered": { "type": "boolean" },
+        "reservationSupported": { "type": "boolean" },
+        "entryExitRestrictions": { "type": "string", "maxLength": 240 },
+        "legalStatus": {
+          "type": "string",
+          "enum": ["draft", "submitted", "under_review", "approved", "rejected", "suspended"]
+        },
+        "isClosed": { "type": "boolean" },
+        "temporaryFull": { "type": "boolean" },
+        "availabilitySource": {
+          "type": "string",
+          "enum": ["cctv_cv", "bay_sensors", "gate_counter", "owner_manual", "driver_report", "simulated_demo"]
+        },
+        "availabilityConfidence": { "type": "number" },
+        "lastUpdatedMs": { "type": "number" },
+        "approvalRef": { "type": "string", "maxLength": 120 },
+        "approvalValidUntil": { "type": "string", "maxLength": 40 },
+        "lastReservationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isDemo": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "ownerId",
+        "address",
+        "lat",
+        "lng",
+        "entranceLat",
+        "entranceLng",
+        "totalCapacity",
+        "occupiedSpaces",
+        "legalStatus",
+        "isClosed",
+        "temporaryFull",
+        "availabilitySource",
+        "lastUpdatedMs",
+        "isDemo",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VerificationRecord": {
+      "title": "VerificationRecord",
+      "description": "Immutable authority verification decision log for a facility.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "facilityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "facilityName": { "type": "string", "maxLength": 160 },
+        "facilityOwnerId": { "type": "string", "maxLength": 128 },
+        "authorityUid": { "type": "string", "maxLength": 128 },
+        "authorityName": { "type": "string", "maxLength": 120 },
+        "decision": { "type": "string", "enum": ["approved", "rejected", "requested_docs", "suspended", "revoked"] },
+        "reason": { "type": "string", "maxLength": 400 },
+        "approvalRef": { "type": "string", "maxLength": 120 },
+        "validUntil": { "type": "string", "maxLength": 40 },
+        "isDemo": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "facilityId", "authorityUid", "decision", "reason", "isDemo", "createdAt"]
+    },
+    "RestrictedSegment": {
+      "title": "RestrictedSegment",
+      "description": "Authority-defined no-parking or restricted road segment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roadName": { "type": "string", "maxLength": 160 },
+        "restrictionType": {
+          "type": "string",
+          "enum": ["no_parking", "bus_stop", "fire_access", "pedestrian_crossing", "footpath", "intersection", "unauthorized_shoulder"]
+        },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "isDemo": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "roadName", "restrictionType", "reason", "createdBy", "isDemo", "createdAt"]
+    },
+    "OccupancyLog": {
+      "title": "OccupancyLog",
+      "description": "Audit log for every facility occupancy count update.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "facilityId": { "type": "string", "maxLength": 128 },
+        "facilityName": { "type": "string", "maxLength": 160 },
+        "facilityOwnerId": { "type": "string", "maxLength": 128 },
+        "previousCount": { "type": "integer" },
+        "newCount": { "type": "integer" },
+        "source": { "type": "string", "maxLength": 64 },
+        "note": { "type": "string", "maxLength": 240 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "facilityId", "previousCount", "newCount", "source", "actorUid", "createdAt"]
+    },
+    "Reservation": {
+      "title": "Reservation",
+      "description": "Atomic parking reservation and single-use QR pass.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 120 },
+        "facilityId": { "type": "string", "maxLength": 128 },
+        "facilityName": { "type": "string", "maxLength": 160 },
+        "facilityOwnerId": { "type": "string", "maxLength": 128 },
+        "vehicleId": { "type": "string", "maxLength": 128 },
+        "vehiclePlate": { "type": "string", "maxLength": 24 },
+        "vehicleType": { "type": "string", "enum": ["two_wheeler", "car", "other"] },
+        "arrivalTime": { "type": "string", "maxLength": 64 },
+        "durationHours": { "type": "number" },
+        "estimatedFeeInr": { "type": "number" },
+        "status": { "type": "string", "enum": ["confirmed", "checked_in", "completed", "cancelled", "expired"] },
+        "qrToken": { "type": "string", "maxLength": 128 },
+        "validFrom": { "type": "string", "maxLength": 64 },
+        "validUntil": { "type": "string", "maxLength": 64 },
+        "qrUsedAt": { "type": "string", "maxLength": 64 },
+        "validatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "driverId",
+        "facilityId",
+        "facilityOwnerId",
+        "vehiclePlate",
+        "vehicleType",
+        "arrivalTime",
+        "durationHours",
+        "status",
+        "qrToken",
+        "validFrom",
+        "validUntil",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Complaint": {
+      "title": "Complaint",
+      "description": "Driver or citizen complaint and availability feedback report.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterId": { "type": "string", "maxLength": 128 },
+        "reporterName": { "type": "string", "maxLength": 120 },
+        "facilityId": { "type": "string", "maxLength": 128 },
+        "facilityName": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "investigating", "resolved"] },
+        "resolutionNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reporterId", "category", "description", "status", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "In-app notification for drivers, owners, and authorities.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 400 },
+        "type": { "type": "string", "maxLength": 48 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "title", "message", "type", "read", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Security and governance audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorRole": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 48 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "actorRole", "action", "targetType", "targetId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles and role assignments"
+    },
+    "/vehicles/{vehicleId}": {
+      "schema": { "$ref": "#/entities/Vehicle" },
+      "description": "Driver registered vehicles"
+    },
+    "/facilities/{facilityId}": {
+      "schema": { "$ref": "#/entities/ParkingFacility" },
+      "description": "Parking facilities across all 6 categories"
+    },
+    "/verificationRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/VerificationRecord" },
+      "description": "Authority verification decisions"
+    },
+    "/restrictedSegments/{segmentId}": {
+      "schema": { "$ref": "#/entities/RestrictedSegment" },
+      "description": "No-parking and restricted road segments"
+    },
+    "/occupancyLogs/{logId}": {
+      "schema": { "$ref": "#/entities/OccupancyLog" },
+      "description": "Facility occupancy change history"
+    },
+    "/reservations/{reservationId}": {
+      "schema": { "$ref": "#/entities/Reservation" },
+      "description": "Atomic parking reservations and QR passes"
+    },
+    "/complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/Complaint" },
+      "description": "User complaints and availability reports"
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "In-app notifications"
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Platform governance audit logs"
+    }
+  }
+}

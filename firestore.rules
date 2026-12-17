@@ -1,0 +1,500 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'visionx.eco@gmail.com';
+    }
+
+    function isAuthority() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'authority'
+      );
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'role', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        data.role in ['driver', 'owner', 'authority'] &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('preferredLanguage' in data) || (data.preferredLanguage is string && data.preferredLanguage.size() <= 24)) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidVehicle(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'plateNumber', 'vehicleType', 'label', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'plateNumber', 'vehicleType', 'label', 'isDefault', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerId) &&
+        data.plateNumber is string && data.plateNumber.size() >= 3 && data.plateNumber.size() <= 24 &&
+        data.vehicleType in ['two_wheeler', 'car', 'other'] &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+        (!('isDefault' in data) || data.isDefault is bool) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidFacility(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'category', 'ownerId', 'address', 'lat', 'lng',
+          'entranceLat', 'entranceLng', 'totalCapacity', 'occupiedSpaces',
+          'legalStatus', 'isClosed', 'temporaryFull', 'availabilitySource',
+          'lastUpdatedMs', 'isDemo', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'category', 'ownerId', 'ownerName', 'contactPhone',
+          'address', 'area', 'roadName', 'roadSide', 'lat', 'lng',
+          'entranceLat', 'entranceLng', 'imageUrl', 'totalCapacity', 'occupiedSpaces',
+          'capacityByType', 'vehicleRestrictions', 'operatingHours', 'is24x7',
+          'hourlyRateInr', 'twoWheelerRateInr', 'covered', 'reservationSupported',
+          'amenities', 'entryExitRestrictions', 'legalStatus', 'isClosed',
+          'temporaryFull', 'availabilitySource', 'availabilityConfidence',
+          'lastUpdatedMs', 'approvalRef', 'approvalValidUntil', 'lastReservationId', 'isDemo',
+          'documentNames', 'baySummary', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 160 &&
+        data.category in ['side_lane', 'municipal_lot', 'commercial_building', 'vacant_plot', 'roadside_bay', 'private_institutional'] &&
+        data.address is string && data.address.size() >= 3 && data.address.size() <= 240 &&
+        data.lat is number && data.lng is number &&
+        data.entranceLat is number && data.entranceLng is number &&
+        data.totalCapacity is int && data.totalCapacity >= 1 && data.totalCapacity <= 50000 &&
+        data.occupiedSpaces is int && data.occupiedSpaces >= 0 && data.occupiedSpaces <= data.totalCapacity &&
+        data.legalStatus in ['draft', 'submitted', 'under_review', 'approved', 'rejected', 'suspended'] &&
+        data.isClosed is bool &&
+        data.temporaryFull is bool &&
+        data.availabilitySource in ['cctv_cv', 'bay_sensors', 'gate_counter', 'owner_manual', 'driver_report', 'simulated_demo'] &&
+        data.lastUpdatedMs is number &&
+        data.isDemo is bool &&
+        (!('lastReservationId' in data) || isValidId(data.lastReservationId)) &&
+        (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 120)) &&
+        (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 32)) &&
+        (!('area' in data) || (data.area is string && data.area.size() <= 80)) &&
+        (!('roadName' in data) || (data.roadName is string && data.roadName.size() <= 120)) &&
+        (!('roadSide' in data) || (data.roadSide is string && data.roadSide.size() <= 60)) &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 400)) &&
+        (!('capacityByType' in data) || (data.capacityByType is map && data.capacityByType.keys().hasOnly(['two_wheeler', 'car', 'other']))) &&
+        (!('operatingHours' in data) || (data.operatingHours is string && data.operatingHours.size() <= 80)) &&
+        (!('is24x7' in data) || data.is24x7 is bool) &&
+        (!('hourlyRateInr' in data) || data.hourlyRateInr is number) &&
+        (!('twoWheelerRateInr' in data) || data.twoWheelerRateInr is number) &&
+        (!('covered' in data) || data.covered is bool) &&
+        (!('reservationSupported' in data) || data.reservationSupported is bool) &&
+        (!('entryExitRestrictions' in data) || (data.entryExitRestrictions is string && data.entryExitRestrictions.size() <= 240)) &&
+        (!('availabilityConfidence' in data) || (data.availabilityConfidence is number && data.availabilityConfidence >= 0 && data.availabilityConfidence <= 100)) &&
+        (!('approvalRef' in data) || (data.approvalRef is string && data.approvalRef.size() <= 120)) &&
+        (!('approvalValidUntil' in data) || (data.approvalValidUntil is string && data.approvalValidUntil.size() <= 40)) &&
+        (!('vehicleRestrictions' in data) || (data.vehicleRestrictions is list && data.vehicleRestrictions.size() <= 5 && (data.vehicleRestrictions.size() == 0 || data.vehicleRestrictions[0] is string))) &&
+        (!('amenities' in data) || (data.amenities is list && data.amenities.size() <= 12 && (data.amenities.size() == 0 || data.amenities[0] is string))) &&
+        (!('documentNames' in data) || (data.documentNames is list && data.documentNames.size() <= 10 && (data.documentNames.size() == 0 || data.documentNames[0] is string))) &&
+        (!('baySummary' in data) || (data.baySummary is list && data.baySummary.size() <= 40)) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidVerificationRecord(data) {
+      return data.keys().hasAll(['id', 'facilityId', 'facilityOwnerId', 'authorityUid', 'decision', 'reason', 'isDemo', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'facilityId', 'facilityName', 'facilityOwnerId', 'authorityUid', 'authorityName', 'decision', 'reason', 'approvalRef', 'validUntil', 'isDemo', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.facilityId) &&
+        isValidId(data.facilityOwnerId) &&
+        isValidId(data.authorityUid) &&
+        data.decision in ['approved', 'rejected', 'requested_docs', 'suspended', 'revoked'] &&
+        data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 400 &&
+        data.isDemo is bool &&
+        (!('facilityName' in data) || (data.facilityName is string && data.facilityName.size() <= 160)) &&
+        (!('authorityName' in data) || (data.authorityName is string && data.authorityName.size() <= 120)) &&
+        (!('approvalRef' in data) || (data.approvalRef is string && data.approvalRef.size() <= 120)) &&
+        (!('validUntil' in data) || (data.validUntil is string && data.validUntil.size() <= 40)) &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidRestrictedSegment(data) {
+      return data.keys().hasAll(['id', 'roadName', 'restrictionType', 'reason', 'createdBy', 'isDemo', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'roadName', 'restrictionType', 'reason', 'coordinates', 'createdBy', 'isDemo', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.createdBy) &&
+        data.roadName is string && data.roadName.size() >= 2 && data.roadName.size() <= 160 &&
+        data.restrictionType in ['no_parking', 'bus_stop', 'fire_access', 'pedestrian_crossing', 'footpath', 'intersection', 'unauthorized_shoulder'] &&
+        data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 240 &&
+        (!('coordinates' in data) || (data.coordinates is list && data.coordinates.size() <= 20)) &&
+        data.isDemo is bool &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidOccupancyLog(data) {
+      return data.keys().hasAll(['id', 'facilityId', 'facilityOwnerId', 'previousCount', 'newCount', 'source', 'actorUid', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'facilityId', 'facilityName', 'facilityOwnerId', 'previousCount', 'newCount', 'source', 'note', 'actorUid', 'actorName', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.facilityId) &&
+        isValidId(data.facilityOwnerId) &&
+        isValidId(data.actorUid) &&
+        data.previousCount is int && data.previousCount >= 0 &&
+        data.newCount is int && data.newCount >= 0 &&
+        data.source is string && data.source.size() >= 2 && data.source.size() <= 64 &&
+        (!('facilityName' in data) || (data.facilityName is string && data.facilityName.size() <= 160)) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 240)) &&
+        (!('actorName' in data) || (data.actorName is string && data.actorName.size() <= 120)) &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidReservation(data) {
+      return data.keys().hasAll([
+          'id', 'driverId', 'facilityId', 'facilityOwnerId', 'vehiclePlate',
+          'vehicleType', 'arrivalTime', 'durationHours', 'status', 'qrToken',
+          'validFrom', 'validUntil', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'driverId', 'driverName', 'facilityId', 'facilityName', 'facilityCategory',
+          'facilityOwnerId', 'vehicleId', 'vehiclePlate', 'vehicleType', 'arrivalTime',
+          'durationHours', 'estimatedFeeInr', 'status', 'qrToken', 'validFrom', 'validUntil',
+          'qrUsedAt', 'validatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.driverId) &&
+        isValidId(data.facilityId) &&
+        isValidId(data.facilityOwnerId) &&
+        data.vehiclePlate is string && data.vehiclePlate.size() >= 3 && data.vehiclePlate.size() <= 24 &&
+        data.vehicleType in ['two_wheeler', 'car', 'other'] &&
+        data.arrivalTime is string && data.arrivalTime.size() <= 64 &&
+        data.durationHours is number && data.durationHours > 0 && data.durationHours <= 72 &&
+        data.status in ['confirmed', 'checked_in', 'completed', 'cancelled', 'expired'] &&
+        data.qrToken is string && data.qrToken.size() >= 8 && data.qrToken.size() <= 128 &&
+        data.validFrom is string && data.validFrom.size() <= 64 &&
+        data.validUntil is string && data.validUntil.size() <= 64 &&
+        (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 120)) &&
+        (!('facilityName' in data) || (data.facilityName is string && data.facilityName.size() <= 160)) &&
+        (!('facilityCategory' in data) || (data.facilityCategory is string && data.facilityCategory.size() <= 40)) &&
+        (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 128)) &&
+        (!('estimatedFeeInr' in data) || data.estimatedFeeInr is number) &&
+        (!('qrUsedAt' in data) || data.qrUsedAt == null || (data.qrUsedAt is string && data.qrUsedAt.size() <= 64)) &&
+        (!('validatedBy' in data) || data.validatedBy == null || (data.validatedBy is string && data.validatedBy.size() <= 128)) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidComplaint(data) {
+      return data.keys().hasAll(['id', 'reporterId', 'category', 'description', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'reporterId', 'reporterName', 'facilityId', 'facilityName', 'category', 'description', 'status', 'resolutionNote', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.reporterId) &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 64 &&
+        data.description is string && data.description.size() >= 4 && data.description.size() <= 500 &&
+        data.status in ['open', 'investigating', 'resolved'] &&
+        (!('reporterName' in data) || (data.reporterName is string && data.reporterName.size() <= 120)) &&
+        (!('facilityId' in data) || (data.facilityId is string && data.facilityId.size() <= 128)) &&
+        (!('facilityName' in data) || (data.facilityName is string && data.facilityName.size() <= 160)) &&
+        (!('resolutionNote' in data) || (data.resolutionNote is string && data.resolutionNote.size() <= 400)) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'message', 'type', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'title', 'message', 'type', 'relatedId', 'read', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 400 &&
+        data.type is string && data.type.size() >= 1 && data.type.size() <= 48 &&
+        (!('relatedId' in data) || (data.relatedId is string && data.relatedId.size() <= 128)) &&
+        data.read is bool &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.actorUid) &&
+        data.actorRole is string && data.actorRole.size() <= 32 &&
+        data.action is string && data.action.size() <= 80 &&
+        data.targetType is string && data.targetType.size() <= 48 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 400)) &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    // 1. Users Collection (PII isolated to owner & authority)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAuthority());
+      allow list: if isAuthority();
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        (incoming().role in ['driver', 'owner'] || (incoming().role == 'authority' && isBootstrappedAdmin()));
+      allow update: if isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'preferredLanguage', 'updatedAt'])) ||
+          (isAuthority() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'name', 'phone', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // 2. Vehicles Collection
+    match /vehicles/{vehicleId} {
+      allow get: if isValidId(vehicleId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(vehicleId) &&
+        isSignedIn() &&
+        isValidVehicle(incoming()) &&
+        incoming().id == vehicleId &&
+        incoming().ownerId == request.auth.uid;
+      allow update: if isValidId(vehicleId) &&
+        isSignedIn() &&
+        isValidVehicle(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['plateNumber', 'vehicleType', 'label', 'isDefault', 'updatedAt']);
+      allow delete: if isValidId(vehicleId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Facilities Collection
+    match /facilities/{facilityId} {
+      allow get: if isValidId(facilityId) && (
+        resource.data.legalStatus == 'approved' ||
+        (isSignedIn() && (resource.data.ownerId == request.auth.uid || isAuthority()))
+      );
+      allow list: if resource.data.legalStatus == 'approved' ||
+        (isSignedIn() && (resource.data.ownerId == request.auth.uid || isAuthority()));
+      allow create: if isValidId(facilityId) &&
+        isSignedIn() &&
+        isValidFacility(incoming()) &&
+        incoming().id == facilityId &&
+        (
+          (incoming().ownerId == request.auth.uid && incoming().legalStatus in ['draft', 'submitted']) ||
+          isAuthority()
+        );
+      allow update: if isValidId(facilityId) &&
+        isSignedIn() &&
+        isValidFacility(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          isAuthority() ||
+          (existing().ownerId == request.auth.uid &&
+            incoming().legalStatus in ['draft', 'submitted'] &&
+            existing().legalStatus in ['draft', 'submitted', 'rejected'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'contactPhone', 'address', 'area', 'roadName', 'roadSide',
+              'lat', 'lng', 'entranceLat', 'entranceLng', 'imageUrl', 'totalCapacity',
+              'capacityByType', 'vehicleRestrictions', 'operatingHours', 'is24x7',
+              'hourlyRateInr', 'twoWheelerRateInr', 'covered', 'reservationSupported',
+              'amenities', 'entryExitRestrictions', 'legalStatus', 'documentNames', 'updatedAt'
+            ])) ||
+          (existing().ownerId == request.auth.uid &&
+            incoming().legalStatus == existing().legalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'occupiedSpaces', 'isClosed', 'temporaryFull', 'availabilitySource',
+              'availabilityConfidence', 'lastUpdatedMs', 'baySummary', 'updatedAt'
+            ])) ||
+          (existing().legalStatus == 'approved' &&
+            !existing().isClosed &&
+            !existing().temporaryFull &&
+            incoming().legalStatus == existing().legalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['occupiedSpaces', 'lastReservationId', 'lastUpdatedMs', 'updatedAt']) &&
+            incoming().occupiedSpaces == existing().occupiedSpaces + 1 &&
+            'lastReservationId' in incoming() &&
+            !exists(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)) &&
+            getAfter(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.driverId == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.facilityId == facilityId &&
+            getAfter(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.status == 'confirmed') ||
+          (existing().legalStatus == 'approved' &&
+            incoming().legalStatus == existing().legalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['occupiedSpaces', 'lastReservationId', 'lastUpdatedMs', 'updatedAt']) &&
+            incoming().occupiedSpaces == existing().occupiedSpaces - 1 &&
+            'lastReservationId' in incoming() &&
+            get(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.driverId == request.auth.uid &&
+            get(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.facilityId == facilityId &&
+            get(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.status == 'confirmed' &&
+            getAfter(/databases/$(database)/documents/reservations/$(incoming().lastReservationId)).data.status == 'cancelled')
+        );
+      allow delete: if false;
+    }
+
+    // 4. Verification Records (Authority creates, Owner reads own, Immutable)
+    match /verificationRecords/{recordId} {
+      allow get: if isValidId(recordId) && isSignedIn() && (
+        isAuthority() || resource.data.facilityOwnerId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAuthority() || resource.data.facilityOwnerId == request.auth.uid
+      );
+      allow create: if isValidId(recordId) &&
+        isAuthority() &&
+        isValidVerificationRecord(incoming()) &&
+        incoming().id == recordId &&
+        incoming().authorityUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // 5. Restricted Road Segments (Authority managed, publicly discoverable for exclusion)
+    match /restrictedSegments/{segmentId} {
+      allow get: if isValidId(segmentId);
+      allow list: if true;
+      allow create: if isValidId(segmentId) &&
+        isAuthority() &&
+        isValidRestrictedSegment(incoming()) &&
+        incoming().id == segmentId &&
+        incoming().createdBy == request.auth.uid;
+      allow update, delete: if isValidId(segmentId) && isAuthority();
+    }
+
+    // 6. Occupancy Logs (Immutable audit of count changes)
+    match /occupancyLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && (
+        isAuthority() || resource.data.facilityOwnerId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAuthority() || resource.data.facilityOwnerId == request.auth.uid
+      );
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        isValidOccupancyLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().actorUid == request.auth.uid &&
+        (isAuthority() || incoming().facilityOwnerId == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // 7. Reservations & QR Passes
+    match /reservations/{reservationId} {
+      allow get: if isValidId(reservationId) && isSignedIn() && (
+        resource.data.driverId == request.auth.uid ||
+        resource.data.facilityOwnerId == request.auth.uid ||
+        isAuthority()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.driverId == request.auth.uid ||
+        resource.data.facilityOwnerId == request.auth.uid ||
+        isAuthority()
+      );
+      allow create: if isValidId(reservationId) &&
+        isSignedIn() &&
+        isValidReservation(incoming()) &&
+        incoming().id == reservationId &&
+        incoming().driverId == request.auth.uid &&
+        incoming().status == 'confirmed' &&
+        (!('qrUsedAt' in incoming()) || incoming().qrUsedAt == null) &&
+        exists(/databases/$(database)/documents/facilities/$(incoming().facilityId)) &&
+        get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.legalStatus == 'approved' &&
+        get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.reservationSupported == true &&
+        get(/databases/$(database)/documents/facilities/$(incoming().facilityId)).data.ownerId == incoming().facilityOwnerId;
+      allow update: if isValidId(reservationId) &&
+        isSignedIn() &&
+        isValidReservation(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().driverId == existing().driverId &&
+        incoming().facilityId == existing().facilityId &&
+        incoming().facilityOwnerId == existing().facilityOwnerId &&
+        incoming().qrToken == existing().qrToken &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (existing().driverId == request.auth.uid &&
+            existing().status == 'confirmed' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          ((existing().facilityOwnerId == request.auth.uid || isAuthority()) &&
+            existing().status == 'confirmed' &&
+            incoming().status in ['checked_in', 'completed', 'expired'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'qrUsedAt', 'validatedBy', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // 8. Complaints & Reports
+    match /complaints/{complaintId} {
+      allow get: if isValidId(complaintId) && isSignedIn() && (
+        resource.data.reporterId == request.auth.uid || isAuthority()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.reporterId == request.auth.uid || isAuthority()
+      );
+      allow create: if isValidId(complaintId) &&
+        isSignedIn() &&
+        isValidComplaint(incoming()) &&
+        incoming().id == complaintId &&
+        incoming().reporterId == request.auth.uid &&
+        incoming().status == 'open';
+      allow update: if isValidId(complaintId) &&
+        isAuthority() &&
+        isValidComplaint(incoming()) &&
+        incoming().reporterId == existing().reporterId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolutionNote', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 9. Notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(notificationId) &&
+        isSignedIn() &&
+        isValidNotification(incoming()) &&
+        incoming().id == notificationId &&
+        (incoming().userId == request.auth.uid || isAuthority());
+      allow update: if isValidId(notificationId) &&
+        isSignedIn() &&
+        isValidNotification(incoming()) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if false;
+    }
+
+    // 10. Audit Logs
+    match /auditLogs/{logId} {
+      allow get, list: if isAuthority();
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        isValidAuditLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}

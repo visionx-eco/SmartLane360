@@ -1,0 +1,6 @@
+{
+  "name": "SmartLane — Unified Smart Parking Network",
+  "description": "Find. Verify. Park. Move. Unified smart parking network connecting drivers, parking operators, and city authorities across six authorized facility categories.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
