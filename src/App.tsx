@@ -60,6 +60,7 @@ import { AuthorityPortalView } from './components/AuthorityPortalView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { NotificationsSettingsView } from './components/NotificationsSettingsView';
 import { QrPassModal } from './components/QrPassModal';
+import { LiveNavigationOverlay } from './components/LiveNavigationOverlay';
 
 type ActiveSection =
   | 'home'
@@ -126,6 +127,10 @@ export default function App() {
 
   const [freshnessLimitMin, setFreshnessLimitMin] = useState<number>(DEFAULT_FRESHNESS_LIMIT_MIN);
   const [activeQrReservation, setActiveQrReservation] = useState<Reservation | null>(null);
+  const [activeNavSession, setActiveNavSession] = useState<{
+    reservation: Reservation;
+    facility: ParkingFacility;
+  } | null>(null);
   const [seedingBusy, setSeedingBusy] = useState(false);
   const [seedSummaryMsg, setSeedSummaryMsg] = useState<string | null>(null);
 
@@ -523,8 +528,36 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    setActiveNavSession(null);
+    setActiveQrReservation(null);
     await signOut(auth);
   };
+
+  const startNavigationForReservation = (res: Reservation) => {
+    if (res.status !== 'confirmed') {
+      setAuthError('Navigation is available only for active confirmed reservations.');
+      return;
+    }
+    const targetFacility = effectiveFacilities.find((f) => f.id === res.facilityId);
+    if (!targetFacility || targetFacility.legalStatus !== 'approved') {
+      setAuthError('Cannot start navigation: reserved facility is not currently verified/approved.');
+      return;
+    }
+    setActiveNavSession((prev) => {
+      if (prev && prev.reservation.id === res.id) {
+        return prev; // Prevent duplicate navigation session for same reservation
+      }
+      return { reservation: res, facility: targetFacility };
+    });
+  };
+
+  const liveActiveQrReservation = activeQrReservation
+    ? driverReservations.find((r) => r.id === activeQrReservation.id) || activeQrReservation
+    : null;
+
+  const liveActiveNavReservation = activeNavSession
+    ? driverReservations.find((r) => r.id === activeNavSession.reservation.id) || activeNavSession.reservation
+    : null;
 
   const handleSeedDemo = async (): Promise<SeedNetworkResult> => {
     if (!firebaseUser || !userProfile) {
@@ -746,6 +779,7 @@ export default function App() {
               });
             }}
             onOpenQrPass={(res) => setActiveQrReservation(res)}
+            onStartNavigation={startNavigationForReservation}
             onAddVehicle={async (payload) => {
               if (!firebaseUser) return;
               await addVehicle(firebaseUser.uid, payload);
@@ -920,10 +954,32 @@ export default function App() {
         </div>
       )}
 
-      {activeQrReservation && (
+      {activeNavSession && liveActiveNavReservation && (
+        <LiveNavigationOverlay
+          key={activeNavSession.reservation.id}
+          reservation={liveActiveNavReservation}
+          facility={
+            effectiveFacilities.find((f) => f.id === activeNavSession.facility.id) ||
+            activeNavSession.facility
+          }
+          restrictedSegments={effectiveRestrictedSegments}
+          onClose={() => setActiveNavSession(null)}
+          onOpenQrPass={(res) => setActiveQrReservation(res)}
+        />
+      )}
+
+      {liveActiveQrReservation && (
         <QrPassModal
-          reservation={activeQrReservation}
+          reservation={liveActiveQrReservation}
           onClose={() => setActiveQrReservation(null)}
+          onNavigate={
+            activeNavSession
+              ? undefined
+              : (res) => {
+                  setActiveQrReservation(null);
+                  startNavigationForReservation(res);
+                }
+          }
           onCancel={async (res) => {
             await cancelReservationAtomic(res);
             setActiveQrReservation((prev) => (prev ? { ...prev, status: 'cancelled' } : null));

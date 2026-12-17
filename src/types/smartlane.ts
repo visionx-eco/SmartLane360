@@ -237,3 +237,24 @@ export interface EvaluatedFacility extends ParkingFacility {
   recommendationScore: number;
   recommendationReason: string;
 }
+
+export interface NavigationRouteStep {
+  instruction: string;
+  maneuverType: string;
+  modifier: string;
+  roadName: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  location: [number, number];
+}
+
+export interface NavigationRouteResponse {
+  provider: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  coordinates: Array<[number, number]>;
+  steps: NavigationRouteStep[];
+  turnByTurnAvailable: boolean;
+  estimatedTrafficIncluded: boolean;
+}
+

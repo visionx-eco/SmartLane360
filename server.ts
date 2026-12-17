@@ -246,6 +246,62 @@ app.post('/api/ai/insights', rateLimit(15, 60_000), async (req, res) => {
   }
 });
 
+interface OsrmStepRaw {
+  name?: string;
+  distance?: number;
+  duration?: number;
+  maneuver?: {
+    type?: string;
+    modifier?: string;
+    exit?: number;
+    location?: [number, number];
+  };
+}
+
+function formatOsrmStepInstruction(step: OsrmStepRaw): string {
+  const type = (step.maneuver?.type || 'continue').toLowerCase();
+  const modifier = (step.maneuver?.modifier || '').toLowerCase();
+  const roadName = typeof step.name === 'string' ? step.name.trim() : '';
+  const onto = roadName ? ` onto ${roadName}` : '';
+  const onRoad = roadName ? ` on ${roadName}` : '';
+  const exit = step.maneuver?.exit;
+
+  if (type === 'arrive') {
+    return roadName ? `Arrive at entrance near ${roadName}` : 'Arrive at parking entrance';
+  }
+  if (type === 'depart') {
+    return `Head ${modifier || 'forward'}${onRoad}`;
+  }
+  if (type === 'roundabout' || type === 'rotary' || type === 'roundabout turn') {
+    return `Enter roundabout${exit ? ` (exit ${exit})` : ''}${onto}`;
+  }
+  if (type === 'exit roundabout' || type === 'exit rotary') {
+    return `Exit roundabout${onto}`;
+  }
+  if (type === 'merge') {
+    return `Merge ${modifier || 'ahead'}${onto}`.trim();
+  }
+  if (type === 'fork') {
+    return `Keep ${modifier || 'straight'} at fork${onto}`;
+  }
+  if (type === 'on ramp' || type === 'off ramp') {
+    const label = type === 'on ramp' ? 'Take ramp' : 'Take exit';
+    return `${label}${modifier ? ` ${modifier}` : ''}${onto}`;
+  }
+  if (type === 'turn' || type === 'end of road') {
+    if (modifier === 'uturn') return `Make a U-turn${onto}`;
+    return `${modifier ? `Turn ${modifier}` : 'Turn'}${onto}`;
+  }
+  if (type === 'new name' || type === 'continue') {
+    if (modifier && modifier !== 'straight') {
+      return `Continue ${modifier}${onto}`;
+    }
+    return `Continue${onto}`;
+  }
+  const cleanType = type.charAt(0).toUpperCase() + type.slice(1).replace(/_/g, ' ');
+  return `${cleanType}${modifier ? ` ${modifier}` : ''}${onto}`;
+}
+
 // OSRM Routing proxy with Haversine fallback
 app.get('/api/route', rateLimit(60, 60_000), async (req, res) => {
   const fromLat = Number(req.query.fromLat);
@@ -266,7 +322,7 @@ app.get('/api/route', rateLimit(60, 60_000), async (req, res) => {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4500);
-    const osrmUrl = `https://router.project-osrm.org/route/v1/${profile}/${fromLng},${fromLat};${toLng},${toLat}?overview=full&geometries=geojson`;
+    const osrmUrl = `https://router.project-osrm.org/route/v1/${profile}/${fromLng},${fromLat};${toLng},${toLat}?overview=full&geometries=geojson&steps=true`;
     const response = await fetch(osrmUrl, { signal: controller.signal });
     clearTimeout(timer);
 
@@ -274,11 +330,35 @@ app.get('/api/route', rateLimit(60, 60_000), async (req, res) => {
       const data = await response.json();
       const route = data?.routes?.[0];
       if (route?.geometry?.coordinates) {
+        const rawSteps: OsrmStepRaw[] = Array.isArray(route?.legs?.[0]?.steps)
+          ? route.legs[0].steps
+          : [];
+        const steps = rawSteps
+          .filter(
+            (s) =>
+              Array.isArray(s.maneuver?.location) &&
+              s.maneuver!.location!.length >= 2 &&
+              Number.isFinite(s.maneuver!.location![0]) &&
+              Number.isFinite(s.maneuver!.location![1])
+          )
+          .map((s) => ({
+            instruction: formatOsrmStepInstruction(s),
+            maneuverType: s.maneuver?.type || 'continue',
+            modifier: s.maneuver?.modifier || '',
+            roadName: typeof s.name === 'string' ? s.name.trim() : '',
+            distanceMeters: Math.max(0, Math.round(Number(s.distance) || 0)),
+            durationSeconds: Math.max(0, Math.round(Number(s.duration) || 0)),
+            location: [s.maneuver!.location![1], s.maneuver!.location![0]] as [number, number],
+          }));
+
         return res.json({
           provider: 'OSRM',
           distanceMeters: Math.round(route.distance),
           durationSeconds: Math.round(route.duration),
           coordinates: route.geometry.coordinates.map(([lng, lat]: [number, number]) => [lat, lng]),
+          steps,
+          turnByTurnAvailable: steps.length > 0,
+          estimatedTrafficIncluded: false,
         });
       }
     }
@@ -304,6 +384,9 @@ app.get('/api/route', rateLimit(60, 60_000), async (req, res) => {
       [fromLat, fromLng],
       [toLat, toLng],
     ],
+    steps: [],
+    turnByTurnAvailable: false,
+    estimatedTrafficIncluded: false,
   });
 });
 

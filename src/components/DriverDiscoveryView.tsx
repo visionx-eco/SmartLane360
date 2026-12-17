@@ -52,6 +52,7 @@ interface DriverDiscoveryViewProps {
     durationHours: number;
   }) => Promise<Reservation>;
   onOpenQrPass: (res: Reservation) => void;
+  onStartNavigation: (res: Reservation) => void;
   onAddVehicle: (payload: { plateNumber: string; vehicleType: VehicleType; label: string }) => Promise<void>;
   onRemoveVehicle: (vehicleId: string) => Promise<void>;
   onSubmitComplaint: (payload: { facilityId?: string; facilityName?: string; category: string; description: string }) => Promise<void>;
@@ -76,6 +77,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
   onRequireAuth,
   onBookReservation,
   onOpenQrPass,
+  onStartNavigation,
   onAddVehicle,
   onRemoveVehicle,
   onSubmitComplaint,
@@ -122,6 +124,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
   const [bookingPlate, setBookingPlate] = useState('');
   const [selectedVehicleId, setSelectedVehicleId] = useState<string>('');
   const [bookingBusy, setBookingBusy] = useState(false);
+  const [lastConfirmedReservation, setLastConfirmedReservation] = useState<Reservation | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Complaint / Driver signal form
@@ -298,6 +301,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
         arrivalTime: new Date(bookingArrival).toISOString(),
         durationHours: bookingHours,
       });
+      setLastConfirmedReservation(created);
       setFeedback({ type: 'success', text: `Reservation confirmed! QR Pass ${created.qrToken} ready.` });
       onOpenQrPass(created);
     } catch (err) {
@@ -391,7 +395,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
 
       {feedback && (
         <div
-          className={`rounded-xl px-4 py-3 text-sm flex items-center justify-between gap-3 border ${
+          className={`rounded-xl px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3 border ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-rose-50 border-rose-200 text-rose-900'
@@ -405,9 +409,28 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
             )}
             <span>{feedback.text}</span>
           </div>
-          <button type="button" onClick={() => setFeedback(null)} className="text-xs underline shrink-0">
-            Dismiss
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {feedback.type === 'success' && lastConfirmedReservation?.status === 'confirmed' && (
+              <button
+                type="button"
+                onClick={() => onStartNavigation(lastConfirmedReservation)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg"
+              >
+                <Navigation className="w-3.5 h-3.5" />
+                Navigate to Parking
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setFeedback(null);
+                setLastConfirmedReservation(null);
+              }}
+              className="text-xs underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -1032,14 +1055,26 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                         <span className="tabular-nums">Duration: {res.durationHours}h (INR {res.estimatedFeeInr ?? 0})</span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenQrPass(res)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 self-start sm:self-auto shrink-0"
-                    >
-                      <QrCode className="w-3.5 h-3.5" />
-                      Open QR Pass
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+                      {res.status === 'confirmed' && !isWindowExpired && (
+                        <button
+                          type="button"
+                          onClick={() => onStartNavigation(res)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-500"
+                        >
+                          <Navigation className="w-3.5 h-3.5" />
+                          Navigate to Parking
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onOpenQrPass(res)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        Open QR Pass
+                      </button>
+                    </div>
                   </div>
                 );
               })}

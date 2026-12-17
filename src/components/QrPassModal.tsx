@@ -1,15 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Reservation } from '../types/smartlane';
-import { AlertCircle, CheckCircle2, Clock, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Navigation, ShieldCheck, X } from 'lucide-react';
 
 interface QrPassModalProps {
   reservation: Reservation;
   onClose: () => void;
   onCancel?: (reservation: Reservation) => Promise<void>;
+  onNavigate?: (reservation: Reservation) => void;
 }
 
-export const QrPassModal: React.FC<QrPassModalProps> = ({ reservation, onClose, onCancel }) => {
+export const QrPassModal: React.FC<QrPassModalProps> = ({
+  reservation,
+  onClose,
+  onCancel,
+  onNavigate,
+}) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [cancelling, setCancelling] = useState(false);
 
@@ -37,7 +43,7 @@ export const QrPassModal: React.FC<QrPassModalProps> = ({ reservation, onClose, 
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[60] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-xl">
         <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -121,7 +127,17 @@ export const QrPassModal: React.FC<QrPassModalProps> = ({ reservation, onClose, 
             </p>
           </div>
 
-          <div className="flex items-center justify-end gap-3 pt-1">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+            {reservation.status === 'confirmed' && onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate(reservation)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg transition-colors"
+              >
+                <Navigation className="w-3.5 h-3.5" />
+                Navigate to Parking
+              </button>
+            )}
             {reservation.status === 'confirmed' && onCancel && (
               <button
                 type="button"
