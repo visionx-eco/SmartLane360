@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   AvailabilitySource,
+  Complaint,
   OccupancyLog,
   ParkingCategory,
   ParkingFacility,
@@ -26,14 +27,17 @@ import {
   DEFAULT_LIMITED_THRESHOLD_PCT,
   formatMinutesAgo,
   getSourceClassification,
+  isApprovalExpired,
   SOURCE_LABELS,
 } from '../lib/availabilityEngine';
+import { CvOccupancyPanel } from './CvOccupancyPanel';
 
 interface OwnerPortalViewProps {
   userProfile: UserProfile | null;
   facilities: ParkingFacility[];
   reservations: Reservation[];
   occupancyLogs: OccupancyLog[];
+  complaints?: Complaint[];
   freshnessLimitMin: number;
   defaultLimitedThresholdPct: number;
   uiClockMs: number;
@@ -67,6 +71,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
   facilities,
   reservations,
   occupancyLogs,
+  complaints = [],
   freshnessLimitMin,
   defaultLimitedThresholdPct,
   uiClockMs,
@@ -78,7 +83,7 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
   onValidateQr,
   onCheckoutReservation,
 }) => {
-  const [tab, setTab] = useState<'operations' | 'register' | 'qr_gate' | 'logs'>('operations');
+  const [tab, setTab] = useState<'operations' | 'register' | 'qr_gate' | 'cv_sim' | 'reports' | 'logs'>('operations');
   const [selectedFacilityId, setSelectedFacilityId] = useState<string>('');
   const [recountValue, setRecountValue] = useState<string>('');
   const [policyThresholdInput, setPolicyThresholdInput] = useState<string>('');
@@ -128,14 +133,41 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
     const totalCap = myFacilities.reduce((s, f) => s + f.totalCapacity, 0);
     const totalOcc = myFacilities.reduce((s, f) => s + f.occupiedSpaces, 0);
     const approved = myFacilities.filter((f) => f.legalStatus === 'approved').length;
+    const todayKey = new Date(uiClockMs).toDateString();
+    const todayBookings = reservations.filter((r) => new Date(r.createdAt).toDateString() === todayKey).length;
+    const checkedInNow = reservations.filter((r) => r.status === 'checked_in').length;
+    const checkoutsToday = reservations.filter(
+      (r) => r.checkedOutAt && new Date(r.checkedOutAt).toDateString() === todayKey
+    ).length;
     return {
       totalCap,
       totalOcc,
       available: Math.max(0, totalCap - totalOcc),
       utilization: totalCap > 0 ? Math.round((totalOcc / totalCap) * 100) : 0,
       approved,
+      todayBookings,
+      checkedInNow,
+      checkoutsToday,
     };
-  }, [myFacilities]);
+  }, [myFacilities, reservations, uiClockMs]);
+
+  const expiryWarnings = useMemo(() => {
+    const thirtyDaysMs = uiClockMs + 30 * 86_400_000;
+    return myFacilities
+      .filter((f) => f.legalStatus === 'approved' && f.approvalValidUntil)
+      .filter((f) => {
+        if (isApprovalExpired(f.approvalValidUntil, uiClockMs)) return true;
+        const parsed = /^\d{4}-\d{2}-\d{2}$/.test((f.approvalValidUntil || '').trim())
+          ? Date.parse(`${f.approvalValidUntil!.trim()}T23:59:59Z`)
+          : Date.parse(f.approvalValidUntil || '');
+        return Number.isFinite(parsed) && parsed <= thirtyDaysMs;
+      });
+  }, [myFacilities, uiClockMs]);
+
+  const assignedReports = useMemo(() => {
+    const myIds = new Set(myFacilities.map((f) => f.id));
+    return complaints.filter((c) => c.facilityId && myIds.has(c.facilityId));
+  }, [complaints, myFacilities]);
 
   if (!userProfile) {
     return (
@@ -348,7 +380,19 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
             <span className="text-xl font-bold tabular-nums">{totals.utilization}%</span>
           </div>
         </div>
+        <div className="border-t border-slate-800 pt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+          <span>
+            <strong>Today&apos;s Performance:</strong> {totals.todayBookings} booking(s) · {totals.checkedInNow} currently parked · {totals.checkoutsToday} checked out today
+          </span>
+          <span className="text-slate-400">Assigned community reports: {assignedReports.length}</span>
+        </div>
       </div>
+
+      {expiryWarnings.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-900">
+          <strong>Approval Expiry Notice:</strong> {expiryWarnings.length} facility(ies) have expired or &lt;30-day authorization validity ({expiryWarnings.map((f) => f.name).join(', ')}). Contact Authority to renew.
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit max-w-full">
@@ -356,13 +400,15 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
           { id: 'operations', label: 'Occupancy & Status' },
           { id: 'register', label: 'Register Facility' },
           { id: 'qr_gate', label: `QR Gate Check-In (${reservations.length})` },
+          { id: 'cv_sim', label: 'CV / Sensor Pipeline' },
+          { id: 'reports', label: `Reports (${assignedReports.length})` },
           { id: 'logs', label: `Occupancy Audit (${occupancyLogs.length})` },
         ].map((item) => (
           <button
             key={item.id}
             type="button"
             onClick={() => setTab(item.id as typeof tab)}
-            className={`px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+            className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
               tab === item.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -1050,6 +1096,62 @@ export const OwnerPortalView: React.FC<OwnerPortalViewProps> = ({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {tab === 'cv_sim' && (
+        <div className="space-y-4">
+          {!activeFacility ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-6 text-xs text-slate-600">
+              Select or register a facility first to inspect the CV / Sensor detection adapter.
+            </div>
+          ) : (
+            <CvOccupancyPanel
+              facility={activeFacility}
+              onApplyCount={async (newOccupiedCount, note) => {
+                await onUpdateOccupancy({
+                  facilityId: activeFacility.id,
+                  mode: 'exact',
+                  exactCount: newOccupiedCount,
+                  source: 'owner_manual',
+                  note,
+                });
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {tab === 'reports' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-slate-900">Community Reports for Assigned Facilities</h3>
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600">
+              Read-only · Authority resolves
+            </span>
+          </div>
+          {assignedReports.length === 0 ? (
+            <p className="text-xs text-slate-500">No community reports assigned to your facilities.</p>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {assignedReports.map((c) => (
+                <div key={c.id} className="py-3 text-xs space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      {c.facilityName || c.facilityId} · {c.category.replace(/_/g, ' ')}
+                    </span>
+                    <span className="uppercase font-semibold px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px]">
+                      {c.status.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  <p className="text-slate-700">{c.description}</p>
+                  {c.resolutionNote && (
+                    <p className="text-[11px] text-emerald-800">Authority note: {c.resolutionNote}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

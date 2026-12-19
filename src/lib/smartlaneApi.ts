@@ -42,6 +42,7 @@ import {
 } from '../data/nagpurSeed';
 import {
   computeAvailabilityState,
+  computeSimulatedDemoTelemetry,
   DEFAULT_FRESHNESS_LIMIT_MIN,
   DEFAULT_LIMITED_THRESHOLD_PCT,
   isApprovalExpired,
@@ -749,6 +750,7 @@ export async function checkoutReservationAtomic(params: {
 
       tx.update(resRef, {
         status: 'completed',
+        checkedOutAt: isoNow,
         updatedAt: isoNow,
       });
 
@@ -1147,20 +1149,26 @@ export async function submitComplaint(params: {
   reporterName: string;
   facilityId?: string;
   facilityName?: string;
+  facilityOwnerId?: string;
+  locationLabel?: string;
   category: string;
   description: string;
+  photoStatus?: 'not_attached' | 'storage_unavailable';
 }): Promise<Complaint> {
   const id = makeId('cmp');
   const isoNow = new Date().toISOString();
   const complaint: Complaint = {
     id,
     reporterId: params.reporterId,
-    reporterName: params.reporterName,
+    reporterName: params.reporterName.slice(0, 120),
     ...(params.facilityId ? { facilityId: params.facilityId } : {}),
-    ...(params.facilityName ? { facilityName: params.facilityName } : {}),
-    category: params.category,
-    description: params.description.trim(),
-    status: 'open',
+    ...(params.facilityName ? { facilityName: params.facilityName.slice(0, 140) } : {}),
+    ...(params.facilityOwnerId ? { facilityOwnerId: params.facilityOwnerId } : {}),
+    ...(params.locationLabel?.trim() ? { locationLabel: params.locationLabel.trim().slice(0, 160) } : {}),
+    category: params.category.slice(0, 60),
+    description: params.description.trim().slice(0, 800),
+    status: 'submitted',
+    photoStatus: params.photoStatus || 'not_attached',
     createdAt: isoNow,
     updatedAt: isoNow,
   };
@@ -1173,6 +1181,38 @@ export async function submitComplaint(params: {
   }
 }
 
+export async function reviewCommunityReport(params: {
+  complaintId: string;
+  status: 'under_review' | 'investigating' | 'verified' | 'resolved' | 'rejected';
+  resolutionNote: string;
+  actionTaken?: string;
+  reviewerUid: string;
+  reviewerName: string;
+}): Promise<void> {
+  const path = `complaints/${params.complaintId}`;
+  const isoNow = new Date().toISOString();
+  try {
+    await updateDoc(doc(db, 'complaints', params.complaintId), {
+      status: params.status,
+      resolutionNote: params.resolutionNote.trim().slice(0, 500),
+      ...(params.actionTaken?.trim() ? { actionTaken: params.actionTaken.trim().slice(0, 300) } : {}),
+      reviewedBy: params.reviewerName.slice(0, 120),
+      reviewedAt: isoNow,
+      updatedAt: isoNow,
+    });
+    await writeAuditLog(
+      params.reviewerUid,
+      'authority',
+      `REPORT_${params.status.toUpperCase()}`,
+      'complaint',
+      params.complaintId,
+      `${params.status}: ${(params.actionTaken || params.resolutionNote).slice(0, 160)}`
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function resolveComplaint(
   complaintId: string,
   status: 'investigating' | 'resolved',
@@ -1182,7 +1222,7 @@ export async function resolveComplaint(
   try {
     await updateDoc(doc(db, 'complaints', complaintId), {
       status,
-      resolutionNote: resolutionNote.trim(),
+      resolutionNote: resolutionNote.trim().slice(0, 500),
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -1249,5 +1289,124 @@ export async function seedNagpurDemoNetwork(
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'facilities');
+  }
+}
+
+export interface RefreshDemoTelemetryResult {
+  refreshedCount: number;
+  skippedCount: number;
+  refreshedNames: string[];
+}
+
+/**
+ * Controlled on-demand simulated telemetry refresh for eligible active approved `isDemo` facilities ONLY.
+ * Strictly skips:
+ * - Real operator facilities (`isDemo === false`)
+ * - Closed, suspended, rejected, or pending facilities
+ * - Intentionally stale demo feed (`demo_civil_lines_stale`)
+ * - Facilities outside the caller's authorized scope when called by an operator
+ */
+export async function refreshSimulatedDemoTelemetry(params: {
+  uid: string;
+  role: 'authority' | 'owner';
+  facilities: ParkingFacility[];
+  policyFreshnessMin?: number;
+  policyLimitedThresholdPct?: number;
+}): Promise<RefreshDemoTelemetryResult> {
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs).toISOString();
+  const freshnessMin = params.policyFreshnessMin ?? DEFAULT_FRESHNESS_LIMIT_MIN;
+  const thresholdPct = params.policyLimitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT;
+
+  const refreshedNames: string[] = [];
+  let skippedCount = 0;
+
+  try {
+    for (const candidate of params.facilities) {
+      if (
+        params.role === 'owner' &&
+        candidate.ownerId !== params.uid &&
+        !(candidate.authorizedOperatorUids?.includes(params.uid) ?? false)
+      ) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const preview = computeSimulatedDemoTelemetry(candidate, nowMs);
+      if (!preview) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const facRef = doc(db, 'facilities', candidate.id);
+      const updatedName = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(facRef);
+        if (!snap.exists()) return null;
+        const liveFac = snap.data() as ParkingFacility;
+
+        if (
+          params.role === 'owner' &&
+          liveFac.ownerId !== params.uid &&
+          !(liveFac.authorizedOperatorUids?.includes(params.uid) ?? false)
+        ) {
+          return null;
+        }
+
+        const txNowMs = Date.now();
+        const txIso = new Date(txNowMs).toISOString();
+        const demoTelemetry = computeSimulatedDemoTelemetry(liveFac, txNowMs);
+        if (!demoTelemetry) return null;
+
+        const postFac: ParkingFacility = {
+          ...liveFac,
+          occupiedSpaces: demoTelemetry.occupiedSpaces,
+          availabilitySource: demoTelemetry.availabilitySource,
+          availabilityConfidence: demoTelemetry.availabilityConfidence,
+          lastUpdatedMs: demoTelemetry.lastUpdatedMs,
+          lastVerifiedAt: demoTelemetry.lastVerifiedAt,
+        };
+        const computed = computeAvailabilityState(postFac, freshnessMin, txNowMs, thresholdPct);
+
+        tx.update(facRef, {
+          occupiedSpaces: demoTelemetry.occupiedSpaces,
+          availabilitySource: demoTelemetry.availabilitySource,
+          availabilityConfidence: demoTelemetry.availabilityConfidence,
+          lastUpdatedMs: demoTelemetry.lastUpdatedMs,
+          lastVerifiedAt: demoTelemetry.lastVerifiedAt,
+          evaluatedStatus: computed.state,
+          lastEvaluatedAt: txIso,
+          lastStatusReason: `[Simulated Demo] ${computed.statusReason}`.slice(0, 240),
+          lastEvaluationOrigin: 'scheduled_coordinator',
+          updatedAt: txIso,
+        });
+
+        return liveFac.name;
+      });
+
+      if (updatedName) {
+        refreshedNames.push(updatedName);
+      } else {
+        skippedCount += 1;
+      }
+    }
+
+    if (refreshedNames.length > 0) {
+      await writeAuditLog(
+        params.uid,
+        params.role,
+        'REFRESH_SIMULATED_DEMO_TELEMETRY',
+        'system',
+        'demo_telemetry',
+        `Refreshed simulated demo telemetry for ${refreshedNames.length} active demo facilities at ${isoNow} (${skippedCount} skipped: real, closed, pending, or intentionally stale).`
+      );
+    }
+
+    return {
+      refreshedCount: refreshedNames.length,
+      skippedCount,
+      refreshedNames,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'facilities');
   }
 }

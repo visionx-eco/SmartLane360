@@ -1,13 +1,20 @@
+import { readFileSync } from 'node:fs';
 import {
+  AVAILABILITY_STATUS_DESCRIPTIONS,
   computeAvailabilityState,
+  computeSimulatedDemoTelemetry,
   DEFAULT_FRESHNESS_LIMIT_MIN,
   DEFAULT_LIMITED_THRESHOLD_PCT,
+  DEMO_TELEMETRY_REFRESH_MIN_AGE_MS,
   EVALUATION_INTERVAL_MS,
   evaluateFacilityForDriver,
+  getFacilityVerifiedAtMs,
   getSourceClassification,
   hasMeaningfulEvaluationChange,
   isApprovalExpired,
+  isIntentionallyStaleDemoFacility,
   LEASE_EXECUTION_TTL_MS,
+  shouldRefreshSimulatedDemoTelemetry,
 } from '../src/lib/availabilityEngine';
 import {
   evaluateLeaseTransition,
@@ -373,6 +380,149 @@ async function main() {
 
     assertEqual(isApprovalExpired('2027-03-14', baseMs), true, 'expired date flagged');
     assertEqual(isApprovalExpired('2027-03-16', baseMs), false, 'future date valid');
+    assertEqual(demoSrc.badgeLabel, 'SIMULATED DEMO AVAILABILITY', 'explicit simulated demo badge label');
+    assertEqual(AVAILABILITY_STATUS_DESCRIPTIONS.UNKNOWN, 'Availability cannot be verified', 'UNKNOWN description');
+  });
+
+  await runTest('Simulated demo telemetry refresh is deterministic, updates timestamps, and skips real/closed/stale lots', () => {
+    const stale42hMs = baseMs - 42 * 60 * 60_000;
+    const staleDemoLot = makeFacility({
+      id: 'demo_sitabuldi_municipal',
+      name: 'Sitabuldi Multi-Level Municipal Lot (DEMO)',
+      isDemo: true,
+      totalCapacity: 140,
+      occupiedSpaces: 82,
+      availabilitySource: 'gate_counter',
+      lastUpdatedMs: stale42hMs,
+      lastVerifiedAt: new Date(stale42hMs).toISOString(),
+    });
+
+    // Before refresh, 42h-old demo facility is genuinely UNKNOWN
+    assertEqual(computeAvailabilityState(staleDemoLot, 15, baseMs).state, 'UNKNOWN', '42h old is UNKNOWN');
+    assertEqual(shouldRefreshSimulatedDemoTelemetry(staleDemoLot, baseMs), true, 'eligible active demo lot');
+
+    // Deterministic output for identical 10-minute bucket
+    const refreshA = computeSimulatedDemoTelemetry(staleDemoLot, baseMs);
+    const refreshB = computeSimulatedDemoTelemetry(staleDemoLot, baseMs);
+    assert(refreshA !== null && refreshB !== null, 'active demo lot returns telemetry update');
+    assertEqual(refreshA!.occupiedSpaces, refreshB!.occupiedSpaces, 'deterministic occupancy (no random)');
+    assertEqual(refreshA!.availabilitySource, 'simulated_demo', 'explicit simulated_demo source');
+    assertEqual(refreshA!.lastUpdatedMs, baseMs, 'lastUpdatedMs updated');
+    assertEqual(refreshA!.lastVerifiedAt, new Date(baseMs).toISOString(), 'lastVerifiedAt updated');
+
+    const refreshedFac: ParkingFacility = { ...staleDemoLot, ...refreshA! };
+    const afterRefresh = computeAvailabilityState(refreshedFac, 15, baseMs);
+    assertEqual(afterRefresh.state, 'FREE', 'refreshed Sitabuldi demo lot evaluates to FREE');
+    assertEqual(afterRefresh.isStale, false, 'refreshed demo lot is fresh');
+
+    // Within 110s cooldown, no redundant refresh
+    assertEqual(
+      shouldRefreshSimulatedDemoTelemetry(refreshedFac, baseMs + 60_000),
+      false,
+      'skips redundant refresh within cooldown'
+    );
+    // After cooldown >= 110s, eligible on next 120s cycle
+    assertEqual(
+      shouldRefreshSimulatedDemoTelemetry(refreshedFac, baseMs + DEMO_TELEMETRY_REFRESH_MIN_AGE_MS),
+      true,
+      'refreshes again on next cycle'
+    );
+
+    // Real facility MUST NEVER be refreshed with simulated telemetry
+    const realLot = makeFacility({ id: 'real_op_lot', isDemo: false, lastUpdatedMs: stale42hMs });
+    assertEqual(shouldRefreshSimulatedDemoTelemetry(realLot, baseMs), false, 'real lot never simulated');
+    assertEqual(computeSimulatedDemoTelemetry(realLot, baseMs), null, 'real lot returns null');
+
+    // Intentionally stale demo lot MUST STAY UNKNOWN and never auto-refresh
+    const intentionallyStale = makeFacility({
+      id: 'demo_civil_lines_stale',
+      name: 'Civil Lines Secretariat Annexe Lot (DEMO - Stale Feed)',
+      isDemo: true,
+      lastUpdatedMs: stale42hMs,
+      lastVerifiedAt: new Date(stale42hMs).toISOString(),
+    });
+    assertEqual(isIntentionallyStaleDemoFacility(intentionallyStale), true, 'identified as intentionally stale');
+    assertEqual(shouldRefreshSimulatedDemoTelemetry(intentionallyStale, baseMs), false, 'never auto-refreshes stale lot');
+    assertEqual(computeSimulatedDemoTelemetry(intentionallyStale, baseMs), null, 'returns null for stale lot');
+
+    // Closed demo lot MUST NEVER be refreshed
+    const closedDemo = makeFacility({ id: 'demo_itwari_closed', isDemo: true, isClosed: true });
+    assertEqual(shouldRefreshSimulatedDemoTelemetry(closedDemo, baseMs), false, 'closed demo skipped');
+
+    // Full hospital demo lot remains FULL; limited commercial demo lot remains LIMITED
+    const hospitalDemo = makeFacility({ id: 'demo_ramdaspeth_hospital', isDemo: true, totalCapacity: 60, occupiedSpaces: 60 });
+    const hospitalRefresh = computeSimulatedDemoTelemetry(hospitalDemo, baseMs);
+    assert(hospitalRefresh !== null, 'hospital demo refreshes');
+    assertEqual(
+      computeAvailabilityState({ ...hospitalDemo, ...hospitalRefresh! }, 15, baseMs).state,
+      'FULL',
+      'hospital demo stays FULL'
+    );
+
+    const commercialDemo = makeFacility({ id: 'demo_eternity_commercial', isDemo: true, totalCapacity: 90, occupiedSpaces: 85 });
+    const commercialRefresh = computeSimulatedDemoTelemetry(commercialDemo, baseMs);
+    assert(commercialRefresh !== null, 'commercial demo refreshes');
+    assertEqual(
+      computeAvailabilityState({ ...commercialDemo, ...commercialRefresh! }, 15, baseMs).state,
+      'LIMITED',
+      'commercial demo stays LIMITED'
+    );
+  });
+
+  await runTest('Vehicle entry/exit, non-negative reservation math, epoch-seconds timestamps, and operator self-approval rule', () => {
+    const startFac = makeFacility({ totalCapacity: 50, occupiedSpaces: 20 });
+    const baseAvail = computeAvailabilityState(startFac, 15, baseMs);
+    assertEqual(baseAvail.availableSpaces, 30, 'baseline 30 free');
+
+    // Vehicle entry decreases available spaces
+    const afterEntry = computeAvailabilityState({ ...startFac, occupiedSpaces: 21 }, 15, baseMs);
+    assertEqual(afterEntry.availableSpaces, 29, 'vehicle entry decrements available');
+
+    // Vehicle exit increases available spaces
+    const afterExit = computeAvailabilityState({ ...startFac, occupiedSpaces: 19 }, 15, baseMs);
+    assertEqual(afterExit.availableSpaces, 31, 'vehicle exit increments available');
+
+    // Explicit reservedSpaces subtracts once and clamps non-negative (never negative availability)
+    const withReserved = computeAvailabilityState(
+      { ...startFac, occupiedSpaces: 45, reservedSpaces: 3 },
+      15,
+      baseMs
+    );
+    assertEqual(withReserved.availableSpaces, 2, '50 - 45 - 3 = 2');
+    assertEqual(withReserved.state, 'LIMITED', '2/50 = 4% <= 10% -> LIMITED');
+
+    const overReserved = computeAvailabilityState(
+      { ...startFac, occupiedSpaces: 45, reservedSpaces: 12 },
+      15,
+      baseMs
+    );
+    assertEqual(overReserved.availableSpaces, 0, 'clamped to 0, never negative');
+    assertEqual(overReserved.state, 'FULL', '0 available maps to FULL');
+
+    // Negative reservedSpaces rejected as invalid -> UNKNOWN
+    const invalidReserved = computeAvailabilityState(
+      { ...startFac, reservedSpaces: -1 },
+      15,
+      baseMs
+    );
+    assertEqual(invalidReserved.state, 'UNKNOWN', 'negative reservedSpaces yields UNKNOWN');
+
+    // Legacy Unix-seconds timestamp normalization
+    const secondsTs = Math.floor(baseMs / 1000);
+    const secondsFac = makeFacility({ lastUpdatedMs: secondsTs, lastVerifiedAt: undefined });
+    assertEqual(getFacilityVerifiedAtMs(secondsFac), secondsTs * 1000, 'Unix seconds normalized to ms');
+    assertEqual(computeAvailabilityState(secondsFac, 15, baseMs).state, 'FREE', 'normalized timestamp evaluates fresh');
+
+    // Verify firestore.rules forbids operators from self-approving facilities
+    const rules = readFileSync('firestore.rules', 'utf8');
+    assert(
+      rules.includes("incoming().legalStatus in ['draft', 'submitted']"),
+      'operators restricted to draft/submitted on self-edit'
+    );
+    assert(
+      rules.includes('incoming().legalStatus == existing().legalStatus'),
+      'facility operators cannot alter legalStatus on operational updates'
+    );
   });
 
   console.log(`\nAvailability Test Summary: ${passed} passed, ${failed} failed`);

@@ -25,9 +25,11 @@ import {
   getExistingUserProfile,
   isBootstrappedAuthorityUser,
   markNotificationRead,
+  refreshSimulatedDemoTelemetry,
   registerOwnerFacility,
   removeVehicle,
   resolveComplaint,
+  reviewCommunityReport,
   seedNagpurDemoNetwork,
   SeedNetworkResult,
   submitComplaint,
@@ -135,6 +137,8 @@ export default function App() {
   const [delegatedLogsByFac, setDelegatedLogsByFac] = useState<Record<string, OccupancyLog[]>>({});
   const [verificationRecords, setVerificationRecords] = useState<VerificationRecord[]>([]);
   const [complaints, setComplaints] = useState<Complaint[]>([]);
+  const [operatorOwnedComplaints, setOperatorOwnedComplaints] = useState<Complaint[]>([]);
+  const [delegatedComplaintsByFac, setDelegatedComplaintsByFac] = useState<Record<string, Complaint[]>>({});
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [managedUsers, setManagedUsers] = useState<UserProfile[]>([]);
@@ -266,6 +270,8 @@ export default function App() {
       setDelegatedLogsByFac({});
       setVerificationRecords([]);
       setComplaints([]);
+      setOperatorOwnedComplaints([]);
+      setDelegatedComplaintsByFac({});
       setNotifications([]);
       setAuditLogs([]);
       setManagedUsers([]);
@@ -408,6 +414,16 @@ export default function App() {
       )
     );
 
+    if (!isAuthAdmin && userProfile.role === 'owner') {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'complaints'), where('facilityOwnerId', '==', uid), limit(50)),
+          (snap) => setOperatorOwnedComplaints(snap.docs.map((d) => d.data() as Complaint)),
+          (err) => console.warn('Operator owned complaints listener skipped:', err)
+        )
+      );
+    }
+
     unsubs.push(
       onSnapshot(
         query(collection(db, 'notifications'), where('userId', '==', uid), limit(50)),
@@ -451,6 +467,7 @@ export default function App() {
     if (!authReady || !firebaseUser || userProfile?.role !== 'owner' || delegatedFacilityIds.length === 0) {
       setDelegatedResByFac({});
       setDelegatedLogsByFac({});
+      setDelegatedComplaintsByFac({});
       return;
     }
 
@@ -476,12 +493,32 @@ export default function App() {
           (err) => console.warn(`Delegated occupancyLogs listener skipped for ${fid}:`, err)
         )
       );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'complaints'), where('facilityId', '==', fid), limit(25)),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as Complaint);
+            setDelegatedComplaintsByFac((prev) => ({ ...prev, [fid]: list }));
+          },
+          (err) => console.warn(`Delegated complaints listener skipped for ${fid}:`, err)
+        )
+      );
     });
 
     return () => {
       unsubs.forEach((fn) => fn());
     };
   }, [authReady, firebaseUser?.uid, userProfile?.role, delegatedIdsKey]);
+
+  const mergedComplaints = useMemo(() => {
+    const map = new Map<string, Complaint>();
+    complaints.forEach((c) => map.set(c.id, c));
+    operatorOwnedComplaints.forEach((c) => map.set(c.id, c));
+    Object.values(delegatedComplaintsByFac)
+      .flat()
+      .forEach((c) => map.set(c.id, c));
+    return Array.from(map.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [complaints, operatorOwnedComplaints, delegatedComplaintsByFac]);
 
   const ownedFacilities = useMemo(() => {
     const map = new Map<string, ParkingFacility>();
@@ -966,6 +1003,7 @@ export default function App() {
             restrictedSegments={effectiveRestrictedSegments}
             reservations={driverReservations}
             vehicles={vehicles}
+            occupancyLogs={occupancyLogs}
             userProfile={userProfile}
             freshnessLimitMin={freshnessLimitMin}
             defaultLimitedThresholdPct={defaultLimitedThresholdPct}
@@ -1015,6 +1053,7 @@ export default function App() {
             facilities={effectiveFacilities}
             reservations={ownerReservations}
             occupancyLogs={occupancyLogs}
+            complaints={mergedComplaints}
             freshnessLimitMin={freshnessLimitMin}
             defaultLimitedThresholdPct={defaultLimitedThresholdPct}
             uiClockMs={uiClockMs}
@@ -1072,15 +1111,31 @@ export default function App() {
             facilities={effectiveFacilities}
             verificationRecords={verificationRecords}
             restrictedSegments={effectiveRestrictedSegments}
-            complaints={complaints}
+            complaints={mergedComplaints}
             auditLogs={auditLogs}
             managedUsers={managedUsers}
+            occupancyLogs={occupancyLogs}
+            reservations={Array.from(
+              new Map([...driverReservations, ...ownerReservations].map((r) => [r.id, r])).values()
+            )}
             dataMode={dataMode}
             freshnessLimitMin={freshnessLimitMin}
             defaultLimitedThresholdPct={defaultLimitedThresholdPct}
             uiClockMs={uiClockMs}
             schedulerLease={schedulerLease}
             onSeedDemoNetwork={handleSeedDemo}
+            onRefreshDemoTelemetry={async () => {
+              if (!firebaseUser || !userProfile || userProfile.role !== 'authority') {
+                throw new Error('Authority sign-in required.');
+              }
+              return refreshSimulatedDemoTelemetry({
+                uid: firebaseUser.uid,
+                role: 'authority',
+                facilities: dbFacilitiesRef.current,
+                policyFreshnessMin: freshnessLimitMin,
+                policyLimitedThresholdPct: defaultLimitedThresholdPct,
+              });
+            }}
             onAssignUserRole={async (targetUid, nextRole) => {
               if (!firebaseUser) throw new Error('Authority sign-in required.');
               await authorityAssignUserRole({ targetUid, nextRole, actorUid: firebaseUser.uid });
@@ -1117,6 +1172,14 @@ export default function App() {
               });
             }}
             onResolveComplaint={resolveComplaint}
+            onReviewComplaint={async (params) => {
+              if (!firebaseUser || !userProfile) throw new Error('Authority sign-in required.');
+              await reviewCommunityReport({
+                ...params,
+                reviewerUid: firebaseUser.uid,
+                reviewerName: userProfile.name,
+              });
+            }}
           />
         )}
 
@@ -1126,6 +1189,9 @@ export default function App() {
             reservations={Array.from(
               new Map([...driverReservations, ...ownerReservations].map((r) => [r.id, r])).values()
             )}
+            restrictedSegments={effectiveRestrictedSegments}
+            complaints={mergedComplaints}
+            occupancyLogs={occupancyLogs}
             freshnessLimitMin={freshnessLimitMin}
             defaultLimitedThresholdPct={defaultLimitedThresholdPct}
             uiClockMs={uiClockMs}

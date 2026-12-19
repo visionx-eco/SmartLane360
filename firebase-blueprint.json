@@ -214,6 +214,7 @@
         "validFrom": { "type": "string", "maxLength": 64 },
         "validUntil": { "type": "string", "maxLength": 64 },
         "qrUsedAt": { "type": "string", "maxLength": 64 },
+        "checkedOutAt": { "type": "string", "maxLength": 64 },
         "validatedBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -237,7 +238,7 @@
     },
     "Complaint": {
       "title": "Complaint",
-      "description": "Driver or citizen complaint and availability feedback report.",
+      "description": "Driver or citizen community parking report and availability feedback record.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -245,10 +246,19 @@
         "reporterName": { "type": "string", "maxLength": 120 },
         "facilityId": { "type": "string", "maxLength": 128 },
         "facilityName": { "type": "string", "maxLength": 160 },
+        "facilityOwnerId": { "type": "string", "maxLength": 128 },
+        "locationLabel": { "type": "string", "maxLength": 160 },
         "category": { "type": "string", "maxLength": 64 },
         "description": { "type": "string", "maxLength": 500 },
-        "status": { "type": "string", "enum": ["open", "investigating", "resolved"] },
+        "status": {
+          "type": "string",
+          "enum": ["open", "submitted", "under_review", "investigating", "verified", "resolved", "rejected"]
+        },
         "resolutionNote": { "type": "string", "maxLength": 400 },
+        "actionTaken": { "type": "string", "maxLength": 240 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "photoStatus": { "type": "string", "enum": ["not_attached", "storage_unavailable"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

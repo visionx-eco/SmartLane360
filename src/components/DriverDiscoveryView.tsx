@@ -13,11 +13,14 @@ import {
   QrCode,
   Search,
   Sparkles,
+  Star,
   Trash2,
+  TrendingUp,
 } from 'lucide-react';
 import {
   AvailabilityState,
   EvaluatedFacility,
+  OccupancyLog,
   ParkingCategory,
   ParkingFacility,
   Reservation,
@@ -27,20 +30,27 @@ import {
   VehicleType,
 } from '../types/smartlane';
 import {
+  AVAILABILITY_STATUS_DESCRIPTIONS,
   CATEGORY_LABELS,
   CATEGORY_SHORT_LABELS,
   evaluateFacilityForDriver,
   formatMinutesAgo,
+  formatSourceTimestamp,
   getSourceClassification,
 } from '../lib/availabilityEngine';
+import { predictFacilityDemand } from '../lib/demandPredictionEngine';
+import { getAlternativeRecommendations } from '../lib/alternativeRecommendationEngine';
+import type { VoiceParsedIntent } from '../lib/voiceAssistant';
 import { NAGPUR_DESTINATIONS } from '../data/nagpurSeed';
 import { SmartLaneMap } from './SmartLaneMap';
+import { VoiceParkingAssistant } from './VoiceParkingAssistant';
 
 interface DriverDiscoveryViewProps {
   facilities: ParkingFacility[];
   restrictedSegments: RestrictedSegment[];
   reservations: Reservation[];
   vehicles: Vehicle[];
+  occupancyLogs?: OccupancyLog[];
   userProfile: UserProfile | null;
   freshnessLimitMin: number;
   defaultLimitedThresholdPct: number;
@@ -57,7 +67,15 @@ interface DriverDiscoveryViewProps {
   onStartNavigation: (res: Reservation) => void;
   onAddVehicle: (payload: { plateNumber: string; vehicleType: VehicleType; label: string }) => Promise<void>;
   onRemoveVehicle: (vehicleId: string) => Promise<void>;
-  onSubmitComplaint: (payload: { facilityId?: string; facilityName?: string; category: string; description: string }) => Promise<void>;
+  onSubmitComplaint: (payload: {
+    facilityId?: string;
+    facilityName?: string;
+    facilityOwnerId?: string;
+    locationLabel?: string;
+    category: string;
+    description: string;
+    photoStatus?: 'not_attached' | 'storage_unavailable';
+  }) => Promise<void>;
 }
 
 const STATE_BADGE: Record<AvailabilityState, string> = {
@@ -73,6 +91,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
   restrictedSegments,
   reservations,
   vehicles,
+  occupancyLogs = [],
   userProfile,
   freshnessLimitMin,
   defaultLimitedThresholdPct,
@@ -134,7 +153,60 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
   // Complaint / Driver signal form
   const [reportText, setReportText] = useState('');
   const [reportCategory, setReportCategory] = useState('availability_mismatch');
+  const [reportLocationLabel, setReportLocationLabel] = useState('');
+  const [reportWantsPhoto, setReportWantsPhoto] = useState(false);
   const [reportBusy, setReportBusy] = useState(false);
+
+  // Favorites & Recent Searches (stored locally per user UID — zero Firestore writes)
+  const favStorageKey = `smartlane_favorites_${userProfile?.uid || 'guest'}`;
+  const recentStorageKey = `smartlane_recent_${userProfile?.uid || 'guest'}`;
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(favStorageKey);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(recentStorageKey);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [bookingFailedForId, setBookingFailedForId] = useState<string | null>(null);
+  const [bookingStatusFilter, setBookingStatusFilter] = useState<string>('all');
+
+  const toggleFavorite = (facilityId: string) => {
+    setFavoriteIds((prev) => {
+      const next = prev.includes(facilityId)
+        ? prev.filter((id) => id !== facilityId)
+        : [...prev, facilityId];
+      try {
+        localStorage.setItem(favStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const recordRecentSearch = (term: string) => {
+    const clean = term.trim();
+    if (clean.length < 2) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((t) => t.toLowerCase() !== clean.toLowerCase())].slice(0, 5);
+      try {
+        localStorage.setItem(recentStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
 
   // Vehicle form
   const [newPlate, setNewPlate] = useState('');
@@ -167,6 +239,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
       if (reservationOnly && !f.reservationSupported) return false;
       if (coveredOnly && !f.covered) return false;
       if (open24x7Only && !f.is24x7) return false;
+      if (favoritesOnly && !favoriteIds.includes(f.id)) return false;
       if (q) {
         const hay = `${f.name} ${f.address} ${f.area || ''} ${f.roadName || ''} ${CATEGORY_LABELS[f.category]}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -197,6 +270,8 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
     reservationOnly,
     coveredOnly,
     open24x7Only,
+    favoritesOnly,
+    favoriteIds,
     sortBy,
   ]);
 
@@ -204,6 +279,89 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
     () => evaluatedFacilities.find((f) => f.id === selectedFacilityId) || evaluatedFacilities[0] || null,
     [evaluatedFacilities, selectedFacilityId]
   );
+
+  const selectedForecast = useMemo(
+    () =>
+      selectedFacility
+        ? predictFacilityDemand({
+            facility: selectedFacility,
+            occupancyLogs,
+            reservations,
+            nowMs: uiClockMs,
+          })
+        : null,
+    [selectedFacility, occupancyLogs, reservations, uiClockMs]
+  );
+
+  const alternativeRecommendations = useMemo(() => {
+    if (!selectedFacility) return [];
+    const needsAlternatives =
+      selectedFacility.availabilityState === 'FULL' ||
+      selectedFacility.availabilityState === 'CLOSED' ||
+      selectedFacility.availabilityState === 'UNKNOWN' ||
+      bookingFailedForId === selectedFacility.id;
+    if (!needsAlternatives) return [];
+    return getAlternativeRecommendations({
+      originFacility: selectedFacility,
+      referenceLat: userLocation.lat,
+      referenceLng: userLocation.lng,
+      vehicleType,
+      facilities,
+      freshnessLimitMin,
+      defaultLimitedThresholdPct,
+      maxResults: 3,
+      nowMs: uiClockMs,
+    });
+  }, [selectedFacility, bookingFailedForId, userLocation, vehicleType, facilities, freshnessLimitMin, defaultLimitedThresholdPct, uiClockMs]);
+
+  const filteredBookings = useMemo(() => {
+    if (bookingStatusFilter === 'all') return reservations;
+    return reservations.filter((r) => {
+      const isExpired = r.status === 'confirmed' && Date.now() > Date.parse(r.validUntil);
+      if (bookingStatusFilter === 'expired') return r.status === 'expired' || isExpired;
+      if (bookingStatusFilter === 'confirmed') return r.status === 'confirmed' && !isExpired;
+      return r.status === bookingStatusFilter;
+    });
+  }, [reservations, bookingStatusFilter]);
+
+  const handleVoiceIntent = (intent: VoiceParsedIntent) => {
+    if (intent.action === 'open_active_pass') {
+      const active = reservations.find((r) => r.status === 'confirmed' || r.status === 'checked_in');
+      if (active) {
+        onOpenQrPass(active);
+      } else {
+        setSubTab('bookings');
+        setFeedback({ type: 'error', text: 'No active parking pass found. Showing your bookings tab.' });
+      }
+      return;
+    }
+    if (intent.action === 'start_navigation') {
+      const active = reservations.find((r) => r.status === 'confirmed');
+      if (active) {
+        onStartNavigation(active);
+      } else {
+        setFeedback({ type: 'error', text: 'No confirmed reservation ready for navigation yet.' });
+      }
+      return;
+    }
+    setSubTab('discover');
+    if (intent.vehicleType) setVehicleType(intent.vehicleType);
+    if (intent.category) setSelectedCategory(intent.category as ParkingCategory);
+    if (intent.availableOnly) setAvailableOnly(true);
+    if (intent.sortBy) setSortBy(intent.sortBy);
+    if (intent.queryText && intent.action !== 'filter_free' && intent.action !== 'sort_price' && intent.action !== 'sort_nearest') {
+      setSearchTerm(intent.queryText);
+      recordRecentSearch(intent.queryText);
+    } else if (intent.queryText) {
+      const knownArea = NAGPUR_DESTINATIONS.find((d) =>
+        intent.queryText.toLowerCase().includes(d.name.toLowerCase().split(' ')[0])
+      );
+      if (knownArea) {
+        setUserLocation({ lat: knownArea.lat, lng: knownArea.lng, label: knownArea.name });
+      }
+    }
+    setAiMessage(intent.spokenReply);
+  };
 
   const handleUseGeolocation = () => {
     if (!navigator.geolocation) {
@@ -307,6 +465,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
     }
 
     setBookingBusy(true);
+    setBookingFailedForId(null);
     setFeedback(null);
     try {
       const created = await onBookReservation({
@@ -319,6 +478,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
       setFeedback({ type: 'success', text: `Reservation confirmed! QR Pass ${created.qrToken} ready.` });
       onOpenQrPass(created);
     } catch (err) {
+      setBookingFailedForId(selectedFacility.id);
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Unable to confirm reservation.',
@@ -356,11 +516,19 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
       await onSubmitComplaint({
         facilityId: selectedFacility.id,
         facilityName: selectedFacility.name,
+        facilityOwnerId: selectedFacility.ownerId,
+        locationLabel: reportLocationLabel.trim() || selectedFacility.area || selectedFacility.address,
         category: reportCategory,
         description: reportText.trim(),
+        photoStatus: reportWantsPhoto ? 'storage_unavailable' : 'not_attached',
       });
       setReportText('');
-      setFeedback({ type: 'success', text: 'Report submitted to SmartLane Authority review queue.' });
+      setReportLocationLabel('');
+      setReportWantsPhoto(false);
+      setFeedback({
+        type: 'success',
+        text: 'Community report submitted to SmartLane Authority review queue. Official availability is never altered directly by reports.',
+      });
     } catch (err) {
       setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Failed to submit report.' });
     } finally {
@@ -501,6 +669,51 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                 {aiMessage}
               </div>
             )}
+
+            {/* Voice Parking Assistant (EN / HI / TA + text fallback, never auto-books) */}
+            <VoiceParkingAssistant onApplyIntent={handleVoiceIntent} />
+
+            {/* Favorites Toggle & Recent Searches (localStorage) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setFavoritesOnly((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border font-medium transition-colors ${
+                    favoritesOnly
+                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <Star className={`w-3.5 h-3.5 ${favoritesOnly ? 'fill-amber-500 text-amber-600' : 'text-slate-400'}`} />
+                  Favorites ({favoriteIds.length})
+                </button>
+                {searchTerm.trim().length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => recordRecentSearch(searchTerm)}
+                    className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                  >
+                    Save search
+                  </button>
+                )}
+              </div>
+              {recentSearches.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-slate-500 text-[11px]">Recent:</span>
+                  {recentSearches.map((term) => (
+                    <button
+                      key={term}
+                      type="button"
+                      onClick={() => setSearchTerm(term)}
+                      className="px-2 py-0.5 text-[11px] rounded bg-slate-100 hover:bg-slate-200 text-slate-700"
+                    >
+                      {term}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {/* Quick Destination Pins + Category Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -715,8 +928,34 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                           }`}
                         >
                           <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0">
-                              <h3 className="text-sm font-semibold text-slate-900 truncate">{fac.name}</h3>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <h3 className="text-sm font-semibold text-slate-900 truncate">{fac.name}</h3>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label={favoriteIds.includes(fac.id) ? 'Remove favorite' : 'Save favorite'}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    toggleFavorite(fac.id);
+                                  }}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.stopPropagation();
+                                      toggleFavorite(fac.id);
+                                    }
+                                  }}
+                                  className="p-0.5 rounded hover:bg-slate-100 shrink-0"
+                                >
+                                  <Star
+                                    className={`w-3.5 h-3.5 ${
+                                      favoriteIds.includes(fac.id)
+                                        ? 'fill-amber-400 text-amber-500'
+                                        : 'text-slate-300 hover:text-amber-500'
+                                    }`}
+                                  />
+                                </span>
+                              </div>
                               <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
                                 <span>{CATEGORY_SHORT_LABELS[fac.category]}</span>
                                 <span aria-hidden="true">·</span>
@@ -735,12 +974,17 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                             </span>
                           </div>
 
-                          <p className="text-xs text-emerald-800 mt-2">{fac.recommendationReason}</p>
+                          <p className="text-xs font-medium text-slate-700 mt-2">
+                            {fac.availabilityState} — {AVAILABILITY_STATUS_DESCRIPTIONS[fac.availabilityState]}
+                          </p>
+                          <p className="text-xs text-emerald-800 mt-0.5">{fac.recommendationReason}</p>
 
                           <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500">
-                            <span>{getSourceClassification(fac.availabilitySource, fac.isDemo).badgeLabel}</span>
+                            <span className={fac.isDemo ? 'font-semibold text-amber-800' : ''}>
+                              {getSourceClassification(fac.availabilitySource, fac.isDemo).badgeLabel}
+                            </span>
                             <span className="tabular-nums">
-                              Verified {formatMinutesAgo(fac.minutesSinceUpdate)}
+                              Source update {formatSourceTimestamp(fac.verifiedAtMs)} ({formatMinutesAgo(fac.minutesSinceUpdate)})
                               {fac.statusDiffersFromPersisted ? ' · Local UNKNOWN override' : ''}
                             </span>
                           </div>
@@ -804,7 +1048,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                         <span
                           className={`px-2.5 py-1 text-xs font-semibold rounded border shrink-0 ${STATE_BADGE[selectedFacility.availabilityState]}`}
                         >
-                          {selectedFacility.availabilityState}
+                          {selectedFacility.availabilityState} — {AVAILABILITY_STATUS_DESCRIPTIONS[selectedFacility.availabilityState]}
                         </span>
                       </div>
 
@@ -841,8 +1085,10 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                         </div>
                         <div>
                           <strong>Source:</strong>{' '}
-                          {getSourceClassification(selectedFacility.availabilitySource, selectedFacility.isDemo).badgeLabel} ·
-                          Verified {formatMinutesAgo(selectedFacility.minutesSinceUpdate)}
+                          <span className={selectedFacility.isDemo ? 'font-semibold text-amber-800' : ''}>
+                            {getSourceClassification(selectedFacility.availabilitySource, selectedFacility.isDemo).badgeLabel}
+                          </span>{' '}
+                          · Last update {formatSourceTimestamp(selectedFacility.verifiedAtMs)} ({formatMinutesAgo(selectedFacility.minutesSinceUpdate)})
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums">
                           <strong>Evaluation Sync:</strong>{' '}
@@ -1000,31 +1246,156 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                     )}
                   </div>
 
-                  {/* Driver Supporting Signal / Complaint */}
-                  <form onSubmit={handleReportSubmit} className="border-t border-slate-200 p-4 flex flex-wrap items-center gap-2 bg-white">
-                    <select
-                      value={reportCategory}
-                      onChange={(e) => setReportCategory(e.target.value)}
-                      className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50"
-                    >
-                      <option value="availability_mismatch">Report Availability Mismatch</option>
-                      <option value="blocked_entrance">Blocked Entrance / Overcrowding</option>
-                      <option value="overcharging">Tariff Discrepancy</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={reportText}
-                      onChange={(e) => setReportText(e.target.value)}
-                      placeholder="Submit driver signal or issue to authority..."
-                      className="flex-1 min-w-[200px] px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
-                    />
-                    <button
-                      type="submit"
-                      disabled={reportBusy || reportText.trim().length < 5}
-                      className="px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
-                    >
-                      Submit Signal
-                    </button>
+                  {/* Demand Prediction (+30m, +1h, +2h) & Rate Comparison */}
+                  {selectedForecast && (
+                    <div className="border-t border-slate-200 bg-white p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <TrendingUp className="w-3.5 h-3.5 text-indigo-600" />
+                          Upcoming Demand Forecast
+                        </span>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                          {selectedForecast.dataSourceLabel}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 text-xs">
+                        {selectedForecast.points.map((pt) => (
+                          <div key={pt.horizonMinutes} className="bg-slate-50 border border-slate-200 rounded-lg p-2 text-center">
+                            <span className="text-[11px] text-slate-500 block">{pt.horizonLabel}</span>
+                            <span className="font-bold text-slate-900 tabular-nums">{pt.predictedOccupancyPct}%</span>
+                            <span
+                              className={`block mt-0.5 text-[10px] font-bold ${
+                                pt.demandLevel === 'VERY HIGH'
+                                  ? 'text-rose-700'
+                                  : pt.demandLevel === 'HIGH'
+                                  ? 'text-amber-700'
+                                  : 'text-emerald-700'
+                              }`}
+                            >
+                              {pt.demandLevel}
+                            </span>
+                            <span className="text-[10px] text-slate-400">Conf {pt.confidencePct}%</span>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-slate-600">{selectedForecast.advisoryText}</p>
+                    </div>
+                  )}
+
+                  {/* Alternative Recommendations (when FULL, CLOSED, UNKNOWN, or booking fails) */}
+                  {alternativeRecommendations.length > 0 && (
+                    <div className="border-t border-amber-200 bg-amber-50/70 p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-amber-950">
+                          Verified Alternative Parking Nearby ({selectedFacility.availabilityState})
+                        </span>
+                        <span className="text-[11px] text-amber-800">Excludes FULL / CLOSED / UNKNOWN / Expired</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {alternativeRecommendations.map((alt) => (
+                          <button
+                            key={alt.facility.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedFacilityId(alt.facility.id);
+                              setBookingFailedForId(null);
+                              setRouteCoords([]);
+                              setRouteInfo(null);
+                            }}
+                            className="text-left bg-white border border-amber-200 hover:border-emerald-500 rounded-lg p-2.5 text-xs space-y-1 transition-colors"
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-semibold text-slate-900 truncate">{alt.facility.name}</span>
+                              <span className="text-[10px] font-bold text-emerald-700 shrink-0">{alt.matchScore}%</span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 tabular-nums">
+                              {alt.factors.distanceKm} km · ~{alt.estimatedDriveMinutes}m · INR {alt.factors.rateInr}/hr
+                            </p>
+                            <p className="text-[11px] font-medium text-emerald-800">
+                              {alt.factors.availableSpaces} {alt.facility.availabilityState}
+                            </p>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quick Rate Comparison Strip */}
+                  {evaluatedFacilities.length > 1 && (
+                    <div className="border-t border-slate-200 bg-slate-50/70 px-4 py-2.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                      <span className="font-semibold text-slate-800">Rate Comparison:</span>
+                      {[...evaluatedFacilities]
+                        .sort((a, b) => a.effectiveRateInr - b.effectiveRateInr)
+                        .slice(0, 3)
+                        .map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setSelectedFacilityId(f.id)}
+                            className={`px-2 py-0.5 rounded border tabular-nums ${
+                              f.id === selectedFacility.id
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {f.name.split(' ')[0]} · ₹{f.effectiveRateInr}/hr
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                  {/* Upgraded Community Report Form */}
+                  <form onSubmit={handleReportSubmit} className="border-t border-slate-200 p-4 space-y-2 bg-white">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={reportCategory}
+                        onChange={(e) => setReportCategory(e.target.value)}
+                        aria-label="Community report category"
+                        className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50"
+                      >
+                        <option value="availability_mismatch">Availability Mismatch</option>
+                        <option value="blocked_entrance">Blocked Entrance</option>
+                        <option value="unauthorized_parking">Unauthorized Parking</option>
+                        <option value="road_obstruction">Road Obstruction</option>
+                        <option value="inaccessible_facility">Inaccessible Facility</option>
+                        <option value="safety_concern">Safety Concern</option>
+                        <option value="incorrect_info">Incorrect Info</option>
+                        <option value="overcharging">Overcharging / Tariff</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={reportLocationLabel}
+                        onChange={(e) => setReportLocationLabel(e.target.value)}
+                        placeholder="Gate/road location (optional)"
+                        className="w-44 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                      />
+                      <input
+                        type="text"
+                        value={reportText}
+                        onChange={(e) => setReportText(e.target.value)}
+                        placeholder="Describe issue for Authority review..."
+                        className="flex-1 min-w-[180px] px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                      />
+                      <button
+                        type="submit"
+                        disabled={reportBusy || reportText.trim().length < 5}
+                        className="px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        Submit Report
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={reportWantsPhoto}
+                          onChange={(e) => setReportWantsPhoto(e.target.checked)}
+                          className="rounded border-slate-300 text-slate-700"
+                        />
+                        Request photo evidence follow-up (photo upload storage not configured — no images stored in Firestore)
+                      </label>
+                      <span>Reviewed by Authority · Never modifies live counts directly</span>
+                    </div>
                   </form>
                 </div>
               )}
@@ -1035,9 +1406,24 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
 
       {subTab === 'bookings' && (
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-lg font-bold text-slate-900">My Reservations & QR Passes</h2>
-            <span className="text-xs text-slate-500">Server-verified single-use passes</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">My Reservations &amp; Smart Digital Passes</h2>
+              <span className="text-xs text-slate-500">Server-verified single-use entry passes</span>
+            </div>
+            <select
+              value={bookingStatusFilter}
+              onChange={(e) => setBookingStatusFilter(e.target.value)}
+              aria-label="Filter booking history"
+              className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="all">All statuses ({reservations.length})</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="checked_in">Checked In</option>
+              <option value="completed">Checked Out</option>
+              <option value="cancelled">Cancelled</option>
+              <option value="expired">Expired</option>
+            </select>
           </div>
 
           {!userProfile ? (
@@ -1051,16 +1437,18 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                 Sign In with Google
               </button>
             </div>
-          ) : reservations.length === 0 ? (
+          ) : filteredBookings.length === 0 ? (
             <div className="p-8 text-center space-y-2 border border-slate-100 rounded-lg bg-slate-50">
-              <p className="text-sm font-medium text-slate-800">No reservations yet</p>
+              <p className="text-sm font-medium text-slate-800">
+                {reservations.length === 0 ? 'No reservations yet' : 'No reservations match this status filter'}
+              </p>
               <p className="text-xs text-slate-500">
                 Select any verified facility with reservation support in Discover Parking to generate a QR pass.
               </p>
             </div>
           ) : (
             <div className="divide-y divide-slate-200">
-              {reservations.map((res) => {
+              {filteredBookings.map((res) => {
                 const isWindowExpired =
                   res.status === 'confirmed' && Date.now() > Date.parse(res.validUntil);
                 const displayStatus = isWindowExpired ? 'EXPIRED (WINDOW CLOSED)' : res.status.toUpperCase();

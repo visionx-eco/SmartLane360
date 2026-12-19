@@ -108,6 +108,7 @@ export interface ParkingFacility {
   imageUrl?: string;
   totalCapacity: number;
   occupiedSpaces: number;
+  reservedSpaces?: number;
   capacityByType?: {
     two_wheeler: number;
     car: number;
@@ -215,10 +216,30 @@ export interface Reservation {
   validFrom: string;
   validUntil: string;
   qrUsedAt?: string | null;
+  checkedOutAt?: string | null;
   validatedBy?: string | null;
   createdAt: string;
   updatedAt: string;
 }
+
+export type ComplaintStatus =
+  | 'open'
+  | 'submitted'
+  | 'under_review'
+  | 'investigating'
+  | 'verified'
+  | 'resolved'
+  | 'rejected';
+
+export type CommunityReportCategory =
+  | 'blocked_entrance'
+  | 'availability_mismatch'
+  | 'unauthorized_parking'
+  | 'road_obstruction'
+  | 'inaccessible_facility'
+  | 'safety_concern'
+  | 'incorrect_info'
+  | 'overcharging';
 
 export interface Complaint {
   id: string;
@@ -226,12 +247,90 @@ export interface Complaint {
   reporterName?: string;
   facilityId?: string;
   facilityName?: string;
+  facilityOwnerId?: string;
+  locationLabel?: string;
   category: string;
   description: string;
-  status: 'open' | 'investigating' | 'resolved';
+  status: ComplaintStatus;
   resolutionNote?: string;
+  actionTaken?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  photoStatus?: 'not_attached' | 'storage_unavailable';
   createdAt: string;
   updatedAt: string;
+}
+
+export type DemandLevel = 'LOW' | 'MODERATE' | 'HIGH' | 'VERY HIGH';
+
+export interface DemandPredictionPoint {
+  horizonMinutes: 30 | 60 | 120;
+  horizonLabel: '+30 min' | '+1 hr' | '+2 hrs';
+  predictedForIso: string;
+  predictedOccupied: number;
+  predictedOccupancyPct: number;
+  demandLevel: DemandLevel;
+  willLikelyFill: boolean;
+  confidencePct: number;
+  dataSource: string;
+  dataOrigin: 'observed_history' | 'demo_baseline';
+  headline: string;
+}
+
+export interface FacilityDemandForecast {
+  facilityId: string;
+  facilityName: string;
+  category: ParkingCategory;
+  currentOccupancyPct: number;
+  dataOrigin: 'observed_history' | 'demo_baseline';
+  dataSourceLabel: string;
+  historySamplesCount: number;
+  generatedAtIso: string;
+  advisoryText: string;
+  points: DemandPredictionPoint[];
+}
+
+export interface AlternativeRecommendation {
+  facility: EvaluatedFacility;
+  matchScore: number;
+  estimatedDriveMinutes: number;
+  reasons: string[];
+  factors: {
+    distanceKm: number;
+    availableSpaces: number;
+    rateInr: number;
+    operatingHours: string;
+    verificationRef: string;
+    entranceAccess: string;
+  };
+}
+
+export interface TrafficHotspotInsight {
+  id: string;
+  areaLabel: string;
+  facilityId?: string;
+  facilityName?: string;
+  lat: number;
+  lng: number;
+  severity: 'moderate' | 'high' | 'critical';
+  labelKind: 'Observed' | 'Reported' | 'Estimated' | 'Simulated';
+  nearbyRestrictedCount: number;
+  obstructionReportCount: number;
+  currentOccupancyPct: number | null;
+  summary: string;
+  recommendation: string;
+}
+
+export interface OccupancyObservation {
+  id: string;
+  facilityId: string;
+  bayCode?: string;
+  source: AvailabilitySource;
+  classification: 'occupied' | 'available' | 'uncertain';
+  confidencePct: number;
+  observedAtIso: string;
+  adapterName: string;
+  isSyntheticDemo: boolean;
 }
 
 export interface AppNotification {

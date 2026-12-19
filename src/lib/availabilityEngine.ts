@@ -35,7 +35,16 @@ export const SOURCE_LABELS: Record<AvailabilitySource, string> = {
   simulated_demo: 'Demo Telemetry Feed (Simulated)',
 };
 
+export const AVAILABILITY_STATUS_DESCRIPTIONS: Record<AvailabilityState, string> = {
+  FREE: 'Parking available',
+  LIMITED: 'Few spaces available',
+  FULL: 'No available spaces',
+  UNKNOWN: 'Availability cannot be verified',
+  CLOSED: 'Facility is closed',
+};
+
 export const EVALUATION_INTERVAL_MS = 120_000;
+export const DEMO_TELEMETRY_REFRESH_MIN_AGE_MS = 110_000;
 export const LEASE_EXECUTION_TTL_MS = 25_000;
 export const DEFAULT_FRESHNESS_LIMIT_MIN = 15;
 export const DEFAULT_LIMITED_THRESHOLD_PCT = 10;
@@ -50,7 +59,7 @@ export function getSourceClassification(
   if (isDemo || source === 'simulated_demo') {
     return {
       kind: 'simulated_demo',
-      badgeLabel: `Simulated Demo (${SOURCE_LABELS[source]})`,
+      badgeLabel: 'SIMULATED DEMO AVAILABILITY',
     };
   }
   if (source === 'owner_manual') {
@@ -121,14 +130,168 @@ export function isWithinOperatingHours(
   return arrivalMin >= openMin || arrivalMin <= closeMin;
 }
 
+function normalizeEpochMs(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  // Normalize legacy Unix-seconds timestamps (approx 2001..33658) into milliseconds
+  if (raw > 1e9 && raw < 1e12) {
+    return Math.round(raw * 1000);
+  }
+  return raw;
+}
+
 export function getFacilityVerifiedAtMs(facility: ParkingFacility): number {
-  if (facility.lastVerifiedAt) {
-    const parsed = Date.parse(facility.lastVerifiedAt);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return parsed;
+  if (facility.lastVerifiedAt !== undefined && facility.lastVerifiedAt !== null) {
+    if (typeof facility.lastVerifiedAt === 'number') {
+      const normalized = normalizeEpochMs(facility.lastVerifiedAt);
+      if (normalized > 0) return normalized;
+    } else if (typeof facility.lastVerifiedAt === 'string' && facility.lastVerifiedAt.trim()) {
+      const numeric = Number(facility.lastVerifiedAt.trim());
+      if (Number.isFinite(numeric) && numeric > 0) {
+        return normalizeEpochMs(numeric);
+      }
+      const parsed = Date.parse(facility.lastVerifiedAt);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
     }
   }
-  return Number.isFinite(facility.lastUpdatedMs) ? facility.lastUpdatedMs : 0;
+  return normalizeEpochMs(facility.lastUpdatedMs);
+}
+
+/**
+ * Returns true for intentionally stale demo records (e.g., Civil Lines Secretariat Annexe Lot)
+ * that exist solely to demonstrate honest UNKNOWN handling when a feed stops reporting.
+ * Never auto-refresh these facilities.
+ */
+export function isIntentionallyStaleDemoFacility(facility: ParkingFacility): boolean {
+  if (!facility.isDemo) return false;
+  return (
+    facility.id === 'demo_civil_lines_stale' ||
+    facility.name.toLowerCase().includes('stale feed')
+  );
+}
+
+export interface SimulatedDemoTelemetryUpdate {
+  occupiedSpaces: number;
+  availabilitySource: 'simulated_demo';
+  availabilityConfidence: number;
+  lastUpdatedMs: number;
+  lastVerifiedAt: string;
+}
+
+function hashStringDeterministic(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Deterministic simulated demo telemetry generator for active, approved, non-closed `isDemo` facilities.
+ * - NEVER runs for real operator facilities (`isDemo === false`).
+ * - NEVER runs for suspended, pending, rejected, or closed facilities.
+ * - NEVER runs for the intentionally stale demo lot (`demo_civil_lines_stale`).
+ * - Uses deterministic 10-minute time buckets (never `Math.random()`).
+ */
+export function computeSimulatedDemoTelemetry(
+  facility: ParkingFacility,
+  nowMs: number = Date.now()
+): SimulatedDemoTelemetryUpdate | null {
+  if (
+    !facility.isDemo ||
+    facility.legalStatus !== 'approved' ||
+    facility.isClosed ||
+    isIntentionallyStaleDemoFacility(facility)
+  ) {
+    return null;
+  }
+
+  const safeCap = Math.max(1, Math.round(facility.totalCapacity));
+  const isoNow = new Date(nowMs).toISOString();
+
+  // Preserve operator's temporaryFull flag without altering occupancy counts
+  if (facility.temporaryFull) {
+    const safeOcc = Math.min(Math.max(0, Math.round(facility.occupiedSpaces)), safeCap);
+    return {
+      occupiedSpaces: safeOcc,
+      availabilitySource: 'simulated_demo',
+      availabilityConfidence: 92,
+      lastUpdatedMs: nowMs,
+      lastVerifiedAt: isoNow,
+    };
+  }
+
+  // Deterministic 10-minute bucket so repeated evaluations in the same window are identical
+  const bucket = Math.floor(nowMs / 600_000);
+  const seed = hashStringDeterministic(`${facility.id}:${bucket}`);
+  const wave = (seed % 5) - 2; // deterministic integer in [-2, 2]
+
+  let nextOccupied: number;
+  if (facility.id === 'demo_ramdaspeth_hospital') {
+    // Keep hospital demo facility realistically FULL
+    nextOccupied = safeCap;
+  } else if (facility.id === 'demo_eternity_commercial') {
+    // Keep commercial plaza demo facility realistically LIMITED (<= 10% free, >= 1 free)
+    const maxLimitedFree = Math.max(1, Math.floor((safeCap * DEFAULT_LIMITED_THRESHOLD_PCT) / 100));
+    const freeCount = 1 + (seed % maxLimitedFree);
+    nextOccupied = Math.max(0, safeCap - freeCount);
+  } else {
+    // Other approved active demo lots oscillate gently in a realistic FREE band
+    const baseOccById: Record<string, number> = {
+      demo_sitabuldi_municipal: Math.round(safeCap * 0.58),
+      demo_dharampeth_roadside: Math.round(safeCap * 0.62),
+      demo_sadar_sidelane: Math.round(safeCap * 0.4),
+      demo_wardha_vacant_plot: Math.round(safeCap * 0.32),
+    };
+    const fallbackBase =
+      facility.occupiedSpaces > 0 && facility.occupiedSpaces < safeCap
+        ? Math.round(facility.occupiedSpaces)
+        : Math.round(safeCap * 0.5);
+    const baseline = baseOccById[facility.id] ?? fallbackBase;
+    const minFreeForBand = Math.max(
+      1,
+      Math.floor((safeCap * (DEFAULT_LIMITED_THRESHOLD_PCT + 5)) / 100)
+    );
+    const maxOcc = Math.max(0, safeCap - minFreeForBand);
+    nextOccupied = Math.min(maxOcc, Math.max(0, baseline + wave));
+  }
+
+  return {
+    occupiedSpaces: Math.min(safeCap, Math.max(0, Math.round(nextOccupied))),
+    availabilitySource: 'simulated_demo',
+    availabilityConfidence: 92,
+    lastUpdatedMs: nowMs,
+    lastVerifiedAt: isoNow,
+  };
+}
+
+/**
+ * Checks whether an approved, active demo facility is eligible for a scheduled simulated telemetry refresh.
+ * Always returns false for real facilities, closed facilities, and intentionally stale demo lots.
+ */
+export function shouldRefreshSimulatedDemoTelemetry(
+  facility: ParkingFacility,
+  nowMs: number = Date.now(),
+  minAgeMs: number = DEMO_TELEMETRY_REFRESH_MIN_AGE_MS
+): boolean {
+  if (
+    !facility.isDemo ||
+    facility.legalStatus !== 'approved' ||
+    facility.isClosed ||
+    isIntentionallyStaleDemoFacility(facility)
+  ) {
+    return false;
+  }
+  if (facility.availabilitySource !== 'simulated_demo') {
+    return true;
+  }
+  const verifiedAtMs = getFacilityVerifiedAtMs(facility);
+  if (verifiedAtMs <= 0) {
+    return true;
+  }
+  return nowMs - verifiedAtMs >= minAgeMs;
 }
 
 export function getEffectiveLimitedThresholdPct(
@@ -167,12 +330,16 @@ export interface ComputedAvailabilityResult {
 /**
  * Core deterministic availability evaluator.
  * Strict evaluation priority: CLOSED > UNKNOWN > FULL > LIMITED > FREE.
+ * Formula: availableSpaces = max(0, totalCapacity - occupiedSpaces - reservedSpaces).
+ * Note: SmartLane atomic bookings already fold active reservations into `occupiedSpaces`,
+ * so `reservedSpaces` defaults to 0 to prevent double-counting.
  */
 export function computeAvailabilityState(
   facility: ParkingFacility,
   freshnessLimitMin: number = DEFAULT_FRESHNESS_LIMIT_MIN,
   nowMs: number = Date.now(),
-  defaultLimitedThresholdPct: number = DEFAULT_LIMITED_THRESHOLD_PCT
+  defaultLimitedThresholdPct: number = DEFAULT_LIMITED_THRESHOLD_PCT,
+  reservedSpacesOverride?: number
 ): ComputedAvailabilityResult {
   const effectiveFreshnessMin = getEffectiveFreshnessMin(facility, freshnessLimitMin);
   const effectiveThresholdPct = getEffectiveLimitedThresholdPct(facility, defaultLimitedThresholdPct);
@@ -203,13 +370,22 @@ export function computeAvailabilityState(
     };
   }
 
+  const rawReserved =
+    reservedSpacesOverride !== undefined
+      ? reservedSpacesOverride
+      : facility.reservedSpaces !== undefined
+      ? facility.reservedSpaces
+      : 0;
+
   // Validate occupancy integrity before trusting counts
   const hasInvalidCounts =
     !Number.isFinite(facility.totalCapacity) ||
     facility.totalCapacity < 1 ||
     !Number.isFinite(facility.occupiedSpaces) ||
     facility.occupiedSpaces < 0 ||
-    facility.occupiedSpaces > facility.totalCapacity;
+    facility.occupiedSpaces > facility.totalCapacity ||
+    !Number.isFinite(rawReserved) ||
+    rawReserved < 0;
 
   const hasInvalidTimestamp = !Number.isFinite(verifiedAtMs) || verifiedAtMs <= 0;
   const lowConfidence =
@@ -239,7 +415,8 @@ export function computeAvailabilityState(
 
   const safeCap = Math.max(1, facility.totalCapacity);
   const safeOcc = Math.min(Math.max(0, facility.occupiedSpaces), safeCap);
-  const rawAvailable = Math.max(0, safeCap - safeOcc);
+  const safeReserved = Math.max(0, rawReserved);
+  const rawAvailable = Math.max(0, safeCap - safeOcc - safeReserved);
 
   // Priority 3: FULL
   if (facility.temporaryFull || rawAvailable === 0) {
@@ -404,4 +581,11 @@ export function formatMinutesAgo(minutes: number): string {
   if (minutes < 60) return `${minutes} mins ago`;
   const hrs = Math.floor(minutes / 60);
   return hrs === 1 ? '1 hr ago' : `${hrs} hrs ago`;
+}
+
+export function formatSourceTimestamp(verifiedAtMs: number): string {
+  if (!Number.isFinite(verifiedAtMs) || verifiedAtMs <= 0) return 'Unavailable';
+  const date = new Date(verifiedAtMs);
+  if (!Number.isFinite(date.getTime())) return 'Unavailable';
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }

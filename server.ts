@@ -63,18 +63,57 @@ function deterministicQueryParse(rawQuery: string) {
   }
 
   let vehicleType: string | null = null;
-  if (q.includes('bike') || q.includes('scooter') || q.includes('two wheeler') || q.includes('two-wheeler') || q.includes('2w')) {
+  if (
+    q.includes('bike') ||
+    q.includes('scooter') ||
+    q.includes('two wheeler') ||
+    q.includes('two-wheeler') ||
+    q.includes('2w') ||
+    q.includes('बाइक') ||
+    q.includes('स्कूटर') ||
+    q.includes('பைக்') ||
+    q.includes('இருசக்கர')
+  ) {
     vehicleType = 'two_wheeler';
-  } else if (q.includes('car') || q.includes('suv') || q.includes('sedan') || q.includes('4w')) {
+  } else if (
+    q.includes('car') ||
+    q.includes('suv') ||
+    q.includes('sedan') ||
+    q.includes('4w') ||
+    q.includes('कार') ||
+    q.includes('गाड़ी') ||
+    q.includes('கார்')
+  ) {
     vehicleType = 'car';
   }
 
   let sortBy: string = 'best_match';
-  if (q.includes('cheap') || q.includes('low price') || q.includes('sasta') || q.includes('affordable')) {
+  if (
+    q.includes('cheap') ||
+    q.includes('low price') ||
+    q.includes('sasta') ||
+    q.includes('affordable') ||
+    q.includes('सस्ता') ||
+    q.includes('மலிவான') ||
+    q.includes('குறைந்த விலை')
+  ) {
     sortBy = 'lowest_price';
-  } else if (q.includes('near') || q.includes('closest') || q.includes('paas')) {
+  } else if (
+    q.includes('near') ||
+    q.includes('closest') ||
+    q.includes('paas') ||
+    q.includes('पास') ||
+    q.includes('பக்கம்') ||
+    q.includes('அருகில்')
+  ) {
     sortBy = 'nearest';
-  } else if (q.includes('empty') || q.includes('available') || q.includes('free')) {
+  } else if (
+    q.includes('empty') ||
+    q.includes('available') ||
+    q.includes('free') ||
+    q.includes('खाली') ||
+    q.includes('காலி')
+  ) {
     sortBy = 'most_available';
   }
 
@@ -243,6 +282,207 @@ app.post('/api/ai/insights', rateLimit(15, 60_000), async (req, res) => {
   } catch (error) {
     console.error('AI insights error:', error);
     return res.json(buildDeterministicInsights(summary as Record<string, unknown>));
+  }
+});
+
+interface AuthorityAssistantFacilityItem {
+  name?: string;
+  area?: string;
+  category?: string;
+  legalStatus?: string;
+  availabilityState?: string;
+  occupiedSpaces?: number;
+  totalCapacity?: number;
+  isStale?: boolean;
+  isApprovalExpired?: boolean;
+  isDemo?: boolean;
+  predicted1hPct?: number;
+}
+
+interface AuthorityAssistantSnapshot {
+  approvedFacilities?: number;
+  pendingApprovals?: number;
+  totalCapacity?: number;
+  totalOccupied?: number;
+  fullCount?: number;
+  limitedCount?: number;
+  unknownCount?: number;
+  closedCount?: number;
+  openReports?: number;
+  obstructionReports?: number;
+  restrictedSegments?: number;
+  dataMode?: string;
+  facilities?: AuthorityAssistantFacilityItem[];
+  hotspots?: Array<{ areaLabel?: string; severity?: string; obstructionReportCount?: number; labelKind?: string }>;
+  pendingNames?: string[];
+}
+
+function buildDeterministicAuthorityAnswer(question: string, snapshot: AuthorityAssistantSnapshot) {
+  const q = question.toLowerCase();
+  const facilities = Array.isArray(snapshot.facilities) ? snapshot.facilities : [];
+  const hotspots = Array.isArray(snapshot.hotspots) ? snapshot.hotspots : [];
+  const pendingNames = Array.isArray(snapshot.pendingNames) ? snapshot.pendingNames : [];
+  const isDemoMix = facilities.some((f) => f.isDemo) || snapshot.dataMode === 'uninitialized_preview' || snapshot.dataMode === 'live_seeded';
+  const originLabel = isDemoMix
+    ? 'Mixed / Includes Simulated Demo Data (Deterministic Fallback)'
+    : 'Live Firestore Snapshot (Deterministic Fallback)';
+
+  const fullList = facilities.filter((f) => f.availabilityState === 'FULL');
+  const staleList = facilities.filter((f) => f.isStale || f.availabilityState === 'UNKNOWN');
+  const expiredList = facilities.filter((f) => f.isApprovalExpired);
+  const byOccDesc = [...facilities]
+    .filter((f) => Number(f.totalCapacity) > 0 && f.availabilityState !== 'UNKNOWN' && f.availabilityState !== 'CLOSED')
+    .map((f) => ({
+      ...f,
+      pct: Math.round(((Number(f.occupiedSpaces) || 0) / Math.max(1, Number(f.totalCapacity))) * 100),
+    }))
+    .sort((a, b) => b.pct - a.pct);
+  const byOccAsc = [...byOccDesc].sort((a, b) => a.pct - b.pct);
+  const byPredDesc = [...facilities]
+    .filter((f) => typeof f.predicted1hPct === 'number')
+    .sort((a, b) => Number(b.predicted1hPct || 0) - Number(a.predicted1hPct || 0));
+
+  const bullets: string[] = [];
+  let answer = '';
+  let dataBasis: 'observed' | 'predicted' | 'mixed' = 'observed';
+
+  if (q.includes('stale') || q.includes('unknown') || q.includes('fresh') || q.includes('sensor')) {
+    answer =
+      staleList.length > 0
+        ? `${staleList.length} approved facility feed(s) are currently stale or UNKNOWN and hidden from FREE recommendations.`
+        : 'All approved facilities currently report fresh occupancy timestamps within their configured freshness limits.';
+    staleList.slice(0, 5).forEach((f) => {
+      bullets.push(`${f.name || 'Facility'} (${f.area || 'Nagpur'}) — status: ${f.availabilityState || 'UNKNOWN'}`);
+    });
+  } else if (q.includes('pending') || q.includes('approval') || q.includes('expir') || q.includes('verify')) {
+    const pendingCount = Number(snapshot.pendingApprovals ?? pendingNames.length);
+    answer = `There are ${pendingCount} facility registration(s) awaiting Authority review and ${expiredList.length} approved facility(ies) with expired authorization.`;
+    pendingNames.slice(0, 4).forEach((n) => bullets.push(`Pending review: ${n}`));
+    expiredList.slice(0, 4).forEach((f) => bullets.push(`Expired approval: ${f.name || 'Facility'}`));
+  } else if (q.includes('full') || q.includes('capacity') || q.includes('no space')) {
+    answer =
+      fullList.length > 0
+        ? `${fullList.length} approved facility(ies) are currently FULL.`
+        : 'No approved facilities are currently reporting FULL capacity.';
+    fullList.slice(0, 5).forEach((f) => {
+      bullets.push(`${f.name || 'Facility'} (${f.area || 'Nagpur'}) — ${f.occupiedSpaces}/${f.totalCapacity} occupied`);
+    });
+  } else if (q.includes('report') || q.includes('obstruct') || q.includes('complaint') || q.includes('block') || q.includes('hotspot') || q.includes('traffic')) {
+    const openReports = Number(snapshot.openReports ?? 0);
+    const obstructionReports = Number(snapshot.obstructionReports ?? 0);
+    dataBasis = 'mixed';
+    answer = `Tracking ${openReports} open community report(s) (${obstructionReports} obstruction/unauthorized) and ${hotspots.length} estimated parking-to-road risk hotspot(s) across ${Number(snapshot.restrictedSegments ?? 0)} restricted road segment(s). Note: parking occupancy alone does not prove live road traffic congestion.`;
+    hotspots.slice(0, 4).forEach((h) => {
+      bullets.push(`${h.areaLabel || 'Corridor'} — severity: ${h.severity || 'moderate'} (${h.obstructionReportCount || 0} obstruction reports, ${h.labelKind || 'Estimated'})`);
+    });
+  } else if (q.includes('low') || q.includes('under') || q.includes('empty') || q.includes('unused')) {
+    answer =
+      byOccAsc.length > 0
+        ? `Lowest observed utilization is currently at ${byOccAsc[0].name} (${byOccAsc[0].pct}% occupied).`
+        : 'Not enough fresh facility occupancy readings to rank low utilization.';
+    byOccAsc.slice(0, 4).forEach((f) => {
+      bullets.push(`${f.name || 'Facility'} (${f.area || 'Nagpur'}) — ${f.occupiedSpaces}/${f.totalCapacity} (${f.pct}%)`);
+    });
+  } else if (q.includes('demand') || q.includes('predict') || q.includes('forecast') || q.includes('next hour') || q.includes('peak')) {
+    dataBasis = 'predicted';
+    answer =
+      byPredDesc.length > 0
+        ? `Highest +1 hr projected demand is at ${byPredDesc[0].name} (${byPredDesc[0].predicted1hPct}% forecast). DEMO PREDICTION baseline is applied where historical occupancy logs are insufficient.`
+        : 'No approved active facilities are available to generate demand forecasts.';
+    byPredDesc.slice(0, 4).forEach((f) => {
+      bullets.push(`${f.name || 'Facility'} (${f.area || 'Nagpur'}) — +1 hr forecast: ${f.predicted1hPct}%`);
+    });
+  } else {
+    const cap = Number(snapshot.totalCapacity ?? 0);
+    const occ = Number(snapshot.totalOccupied ?? 0);
+    const pct = cap > 0 ? Math.round((occ / cap) * 100) : 0;
+    dataBasis = 'mixed';
+    answer = `Network snapshot: ${Number(snapshot.approvedFacilities ?? facilities.length)} approved facilities, ${occ}/${cap} spaces occupied (${pct}%), ${Number(snapshot.fullCount ?? fullList.length)} FULL, ${Number(snapshot.unknownCount ?? staleList.length)} UNKNOWN/stale, ${Number(snapshot.pendingApprovals ?? 0)} pending approvals, and ${Number(snapshot.openReports ?? 0)} open community reports.`;
+    if (byOccDesc[0]) {
+      bullets.push(`Highest current occupancy: ${byOccDesc[0].name} (${byOccDesc[0].pct}%)`);
+    }
+    if (byPredDesc[0]) {
+      bullets.push(`Highest +1 hr forecast: ${byPredDesc[0].name} (${byPredDesc[0].predicted1hPct}% — demo/estimated)`);
+    }
+    if (hotspots[0]) {
+      bullets.push(`Top estimated risk area: ${hotspots[0].areaLabel} (${hotspots[0].severity})`);
+    }
+  }
+
+  return {
+    answer,
+    bullets,
+    dataBasis,
+    originLabel,
+    generatedAt: new Date().toISOString(),
+    aiPowered: false,
+  };
+}
+
+// Read-only AI Authority Assistant grounded in the provided Firestore network snapshot
+app.post('/api/ai/authority-assistant', rateLimit(20, 60_000), async (req, res) => {
+  const question = typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 400) : '';
+  const snapshot = (req.body?.snapshot && typeof req.body.snapshot === 'object'
+    ? req.body.snapshot
+    : {}) as AuthorityAssistantSnapshot;
+
+  if (!question) {
+    return res.status(400).json({ error: 'Question is required.' });
+  }
+
+  try {
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.json(buildDeterministicAuthorityAnswer(question, snapshot));
+    }
+
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: `Authority question: "${question}"\n\nLive SmartLane Firestore snapshot (JSON, may include demo/simulated baseline fields):\n${JSON.stringify(snapshot).slice(0, 6000)}`,
+        system_instruction:
+          'You are SmartLane Authority Assistant (STRICTLY READ-ONLY). Answer concisely using ONLY the provided SmartLane snapshot. Never modify data, approve/reject facilities, or invent live traffic camera feeds. Clearly distinguish observed counts, reported community issues, and predicted/demo baseline forecasts. Explicitly note if parking occupancy alone cannot prove live road traffic congestion.',
+        store: false,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              answer: { type: 'string' },
+              bullets: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              dataBasis: {
+                type: 'string',
+                description: 'One of observed, predicted, or mixed.',
+              },
+            },
+            required: ['answer', 'bullets', 'dataBasis'],
+          },
+        },
+      }),
+      9000
+    );
+
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+    const basis =
+      parsed.dataBasis === 'observed' || parsed.dataBasis === 'predicted' || parsed.dataBasis === 'mixed'
+        ? parsed.dataBasis
+        : 'mixed';
+    return res.json({
+      answer: typeof parsed.answer === 'string' ? parsed.answer : 'Summary generated from current SmartLane snapshot.',
+      bullets: Array.isArray(parsed.bullets) ? parsed.bullets.slice(0, 6).map(String) : [],
+      dataBasis: basis,
+      originLabel: 'Gemini AI Analysis of Live SmartLane Snapshot (Read-Only)',
+      generatedAt: new Date().toISOString(),
+      aiPowered: true,
+    });
+  } catch (error) {
+    console.error('AI authority assistant error:', error);
+    return res.json(buildDeterministicAuthorityAnswer(question, snapshot));
   }
 });
 

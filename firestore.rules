@@ -237,7 +237,7 @@ service cloud.firestore {
           'id', 'driverId', 'driverName', 'facilityId', 'facilityName', 'facilityCategory',
           'facilityOwnerId', 'vehicleId', 'vehiclePlate', 'vehicleType', 'arrivalTime',
           'durationHours', 'estimatedFeeInr', 'status', 'qrToken', 'validFrom', 'validUntil',
-          'qrUsedAt', 'validatedBy', 'createdAt', 'updatedAt'
+          'qrUsedAt', 'checkedOutAt', 'validatedBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.driverId) &&
@@ -257,6 +257,7 @@ service cloud.firestore {
         (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 128)) &&
         (!('estimatedFeeInr' in data) || data.estimatedFeeInr is number) &&
         (!('qrUsedAt' in data) || data.qrUsedAt == null || (data.qrUsedAt is string && data.qrUsedAt.size() <= 64)) &&
+        (!('checkedOutAt' in data) || data.checkedOutAt == null || (data.checkedOutAt is string && data.checkedOutAt.size() <= 64)) &&
         (!('validatedBy' in data) || data.validatedBy == null || (data.validatedBy is string && data.validatedBy.size() <= 128)) &&
         data.createdAt is string && data.createdAt.size() <= 40 &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
@@ -264,16 +265,26 @@ service cloud.firestore {
 
     function isValidComplaint(data) {
       return data.keys().hasAll(['id', 'reporterId', 'category', 'description', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'reporterId', 'reporterName', 'facilityId', 'facilityName', 'category', 'description', 'status', 'resolutionNote', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'reporterId', 'reporterName', 'facilityId', 'facilityName', 'facilityOwnerId',
+          'locationLabel', 'category', 'description', 'status', 'resolutionNote',
+          'actionTaken', 'reviewedBy', 'reviewedAt', 'photoStatus', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.id) &&
         isValidId(data.reporterId) &&
         data.category is string && data.category.size() >= 2 && data.category.size() <= 64 &&
         data.description is string && data.description.size() >= 4 && data.description.size() <= 500 &&
-        data.status in ['open', 'investigating', 'resolved'] &&
+        data.status in ['open', 'submitted', 'under_review', 'investigating', 'verified', 'resolved', 'rejected'] &&
         (!('reporterName' in data) || (data.reporterName is string && data.reporterName.size() <= 120)) &&
         (!('facilityId' in data) || (data.facilityId is string && data.facilityId.size() <= 128)) &&
         (!('facilityName' in data) || (data.facilityName is string && data.facilityName.size() <= 160)) &&
+        (!('facilityOwnerId' in data) || (data.facilityOwnerId is string && data.facilityOwnerId.size() <= 128)) &&
+        (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 160)) &&
         (!('resolutionNote' in data) || (data.resolutionNote is string && data.resolutionNote.size() <= 400)) &&
+        (!('actionTaken' in data) || (data.actionTaken is string && data.actionTaken.size() <= 240)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64)) &&
+        (!('photoStatus' in data) || data.photoStatus in ['not_attached', 'storage_unavailable']) &&
         data.createdAt is string && data.createdAt.size() <= 40 &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
     }
@@ -558,32 +569,50 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly(['status', 'qrUsedAt', 'validatedBy', 'updatedAt'])) ||
               (existing().status == 'checked_in' &&
                 incoming().status == 'completed' &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkedOutAt', 'updatedAt']))
             ))
         );
       allow delete: if false;
     }
 
-    // 8. Complaints & Reports
+    // 8. Community Parking Reports & Complaints (Drivers create, Operators read assigned, Authority reviews/updates)
     match /complaints/{complaintId} {
       allow get: if isValidId(complaintId) && isSignedIn() && (
-        resource.data.reporterId == request.auth.uid || isAuthority()
+        resource.data.reporterId == request.auth.uid ||
+        isAuthority() ||
+        (isOperator() && 'facilityOwnerId' in resource.data && resource.data.facilityOwnerId == request.auth.uid) ||
+        (isOperator() &&
+          'facilityId' in resource.data &&
+          isValidId(resource.data.facilityId) &&
+          exists(/databases/$(database)/documents/facilities/$(resource.data.facilityId)) &&
+          'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data &&
+          request.auth.uid in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data.authorizedOperatorUids)
       );
       allow list: if isSignedIn() && (
-        resource.data.reporterId == request.auth.uid || isAuthority()
+        resource.data.reporterId == request.auth.uid ||
+        isAuthority() ||
+        (isOperator() && 'facilityOwnerId' in resource.data && resource.data.facilityOwnerId == request.auth.uid) ||
+        (isOperator() &&
+          'facilityId' in resource.data &&
+          isValidId(resource.data.facilityId) &&
+          exists(/databases/$(database)/documents/facilities/$(resource.data.facilityId)) &&
+          'authorizedOperatorUids' in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data &&
+          request.auth.uid in get(/databases/$(database)/documents/facilities/$(resource.data.facilityId)).data.authorizedOperatorUids)
       );
       allow create: if isValidId(complaintId) &&
         isSignedIn() &&
         isValidComplaint(incoming()) &&
         incoming().id == complaintId &&
         incoming().reporterId == request.auth.uid &&
-        incoming().status == 'open';
+        incoming().status in ['open', 'submitted'];
       allow update: if isValidId(complaintId) &&
         isAuthority() &&
         isValidComplaint(incoming()) &&
         incoming().reporterId == existing().reporterId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolutionNote', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'resolutionNote', 'actionTaken', 'reviewedBy', 'reviewedAt', 'updatedAt'
+        ]);
       allow delete: if false;
     }
 
