@@ -64,6 +64,8 @@ import {
 import {
   filterAuthorizedFacilitiesForCoordinator,
   releaseSchedulerLease,
+  resolveLeaseStartedAtMs,
+  resolveLeaseUpdatedAtMs,
   runScheduledAvailabilityCycle,
   SCHEDULER_LOCK_COLLECTION,
   SCHEDULER_LOCK_DOC_ID,
@@ -596,7 +598,11 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Single unified 120s lease-locked coordinator (active ONLY for authenticated Authority & Facility Operator sessions on live DB)
+  const schedulerLeaseRef = useRef<SchedulerLease | null>(schedulerLease);
+  schedulerLeaseRef.current = schedulerLease;
+  const attemptCoordinatorCycleRef = useRef<(() => Promise<void>) | null>(null);
+
+  // Effect 1: Coordinator lifecycle & AbortController (aborts ONLY on auth/role change, preview switch, or unmount — never on lease snapshot updates)
   useEffect(() => {
     const clearCoordinatorTimer = () => {
       if (coordinatorTimerRef.current !== null) {
@@ -616,6 +622,7 @@ export default function App() {
       clearCoordinatorTimer();
       coordinatorAbortRef.current?.abort();
       coordinatorAbortRef.current = null;
+      attemptCoordinatorCycleRef.current = null;
       return;
     }
 
@@ -626,10 +633,9 @@ export default function App() {
     const scheduleNextRun = (delayMs: number) => {
       clearCoordinatorTimer();
       if (disposed) return;
-      const clampedDelay = Math.max(250, delayMs);
       coordinatorTimerRef.current = window.setTimeout(() => {
         void attemptCoordinatorCycle();
-      }, clampedDelay);
+      }, Math.max(250, delayMs));
     };
 
     const computeWaitMs = (lease: SchedulerLease | null): number => {
@@ -637,19 +643,18 @@ export default function App() {
       const jitter = 200 + Math.floor(Math.random() * 450);
       if (!lease) return 400 + jitter;
       if (lease.status === 'running') {
-        const exp = lease.leaseExpiresAtMs || lease.acquiredAtMs + 25_000;
+        const updatedMs = resolveLeaseUpdatedAtMs(lease);
+        const exp = Math.min(lease.leaseExpiresAtMs || updatedMs + 25_000, updatedMs + 25_000);
         return Math.max(500, exp - now) + jitter;
       }
-      const nextAt = lease.nextCycleAtMs || lease.acquiredAtMs + EVALUATION_INTERVAL_MS;
+      // Anchor cooldown to server cycleStartedAtServer so we stay aligned with firestore.rules 115s guard
+      const cycleStartMs = resolveLeaseStartedAtMs(lease);
+      const nextAt = Math.max(lease.nextCycleAtMs || 0, cycleStartMs + EVALUATION_INTERVAL_MS);
       return Math.max(0, nextAt - now) + jitter;
     };
 
     const attemptCoordinatorCycle = async () => {
-      if (disposed) return;
-      if (isRunningCycleRef.current) {
-        scheduleNextRun(10_000);
-        return;
-      }
+      if (disposed || isRunningCycleRef.current) return;
 
       const liveAuthorized = filterAuthorizedFacilitiesForCoordinator(
         dbFacilitiesRef.current,
@@ -678,16 +683,32 @@ export default function App() {
           abortSignal: abortController.signal,
         });
 
+        if (report.error) {
+          console.error(
+            '[SmartLane Coordinator] Cycle failed:',
+            report.reason || 'execution_error',
+            report.error
+          );
+        }
+
         if (!disposed) {
+          if (report.acquired && report.updatedCount > 0) {
+            setUiClockMs(Date.now());
+          }
           if (report.reason === 'active_execution') {
             scheduleNextRun(8_000);
           } else if (report.reason === 'cooldown_active') {
-            scheduleNextRun(computeWaitMs(schedulerLease));
+            scheduleNextRun(computeWaitMs(schedulerLeaseRef.current));
           } else if (!report.acquired && report.error) {
             scheduleNextRun(20_000);
           } else {
-            scheduleNextRun(EVALUATION_INTERVAL_MS + 350);
+            scheduleNextRun(EVALUATION_INTERVAL_MS + 1_200);
           }
+        }
+      } catch (err) {
+        console.error('[SmartLane Coordinator] Unexpected cycle exception:', err);
+        if (!disposed) {
+          scheduleNextRun(20_000);
         }
       } finally {
         isRunningCycleRef.current = false;
@@ -697,7 +718,8 @@ export default function App() {
       }
     };
 
-    scheduleNextRun(computeWaitMs(schedulerLease));
+    attemptCoordinatorCycleRef.current = attemptCoordinatorCycle;
+    scheduleNextRun(computeWaitMs(schedulerLeaseRef.current));
 
     const handlePageHide = () => {
       coordinatorAbortRef.current?.abort();
@@ -709,17 +731,44 @@ export default function App() {
       window.removeEventListener('pagehide', handlePageHide);
       clearCoordinatorTimer();
       coordinatorAbortRef.current?.abort();
+      coordinatorAbortRef.current = null;
+      attemptCoordinatorCycleRef.current = null;
     };
+  }, [authReady, firebaseUser?.uid, userProfile?.role, leaseLoaded, isDemoPreviewOnly]);
+
+  // Effect 2: Re-arm timer on remote lease updates WITHOUT aborting any active in-flight cycle
+  useEffect(() => {
+    if (isRunningCycleRef.current || !attemptCoordinatorCycleRef.current || !schedulerLease) {
+      return;
+    }
+    if (schedulerLease.holderSessionId === coordinatorSessionIdRef.current) {
+      return;
+    }
+    if (coordinatorTimerRef.current !== null) {
+      window.clearTimeout(coordinatorTimerRef.current);
+      coordinatorTimerRef.current = null;
+    }
+    const now = Date.now();
+    const jitter = 200 + Math.floor(Math.random() * 450);
+    const delayMs =
+      schedulerLease.status === 'running'
+        ? Math.max(
+            500,
+            Math.min(
+              schedulerLease.leaseExpiresAtMs || resolveLeaseUpdatedAtMs(schedulerLease) + 25_000,
+              resolveLeaseUpdatedAtMs(schedulerLease) + 25_000
+            ) - now
+          ) + jitter
+        : Math.max(0, resolveLeaseStartedAtMs(schedulerLease) + EVALUATION_INTERVAL_MS - now) + jitter;
+    coordinatorTimerRef.current = window.setTimeout(() => {
+      void attemptCoordinatorCycleRef.current?.();
+    }, Math.max(250, delayMs));
   }, [
-    authReady,
-    firebaseUser?.uid,
-    userProfile?.role,
-    leaseLoaded,
-    isDemoPreviewOnly,
     schedulerLease?.cycleNumber,
     schedulerLease?.status,
     schedulerLease?.nextCycleAtMs,
     schedulerLease?.leaseExpiresAtMs,
+    schedulerLease?.holderSessionId,
   ]);
 
   const handleSignIn = async () => {
@@ -1128,13 +1177,15 @@ export default function App() {
               if (!firebaseUser || !userProfile || userProfile.role !== 'authority') {
                 throw new Error('Authority sign-in required.');
               }
-              return refreshSimulatedDemoTelemetry({
+              const res = await refreshSimulatedDemoTelemetry({
                 uid: firebaseUser.uid,
                 role: 'authority',
                 facilities: dbFacilitiesRef.current,
                 policyFreshnessMin: freshnessLimitMin,
                 policyLimitedThresholdPct: defaultLimitedThresholdPct,
               });
+              setUiClockMs(Date.now());
+              return res;
             }}
             onAssignUserRole={async (targetUid, nextRole) => {
               if (!firebaseUser) throw new Error('Authority sign-in required.');

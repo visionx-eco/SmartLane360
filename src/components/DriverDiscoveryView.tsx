@@ -984,7 +984,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                               {getSourceClassification(fac.availabilitySource, fac.isDemo).badgeLabel}
                             </span>
                             <span className="tabular-nums">
-                              Source update {formatSourceTimestamp(fac.verifiedAtMs)} ({formatMinutesAgo(fac.minutesSinceUpdate)})
+                              Verified {formatMinutesAgo(fac.minutesSinceUpdate).toLowerCase()} · {formatSourceTimestamp(fac.verifiedAtMs)}
                               {fac.statusDiffersFromPersisted ? ' · Local UNKNOWN override' : ''}
                             </span>
                           </div>
@@ -1088,7 +1088,7 @@ export const DriverDiscoveryView: React.FC<DriverDiscoveryViewProps> = ({
                           <span className={selectedFacility.isDemo ? 'font-semibold text-amber-800' : ''}>
                             {getSourceClassification(selectedFacility.availabilitySource, selectedFacility.isDemo).badgeLabel}
                           </span>{' '}
-                          · Last update {formatSourceTimestamp(selectedFacility.verifiedAtMs)} ({formatMinutesAgo(selectedFacility.minutesSinceUpdate)})
+                          · Verified {formatMinutesAgo(selectedFacility.minutesSinceUpdate).toLowerCase()} ({formatSourceTimestamp(selectedFacility.verifiedAtMs)})
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums">
                           <strong>Evaluation Sync:</strong>{' '}

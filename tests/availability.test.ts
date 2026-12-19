@@ -525,6 +525,23 @@ async function main() {
     );
   });
 
+  await runTest('Coordinator lifecycle never aborts itself on lease snapshot updates', () => {
+    const appSource = readFileSync('src/App.tsx', 'utf8');
+    const lifecycleBlock = appSource.match(
+      /\/\/ Effect 1: Coordinator lifecycle[\s\S]*?\}, \[([^\]]+)\]\);/
+    );
+    assert(lifecycleBlock !== null, 'Effect 1 lifecycle hook exists in src/App.tsx');
+    const deps = lifecycleBlock![1];
+    assert(
+      !deps.includes('schedulerLease'),
+      'Lifecycle effect containing AbortController cleanup must NOT depend on schedulerLease'
+    );
+    assert(
+      appSource.includes('schedulerLease.holderSessionId === coordinatorSessionIdRef.current'),
+      'Timer sync effect ignores self-originated lease updates'
+    );
+  });
+
   console.log(`\nAvailability Test Summary: ${passed} passed, ${failed} failed`);
   if (failed > 0) {
     throw new Error(`${failed} test(s) failed`);

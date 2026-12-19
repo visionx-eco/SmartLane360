@@ -1296,6 +1296,7 @@ export interface RefreshDemoTelemetryResult {
   refreshedCount: number;
   skippedCount: number;
   refreshedNames: string[];
+  errors?: string[];
 }
 
 /**
@@ -1319,6 +1320,7 @@ export async function refreshSimulatedDemoTelemetry(params: {
   const thresholdPct = params.policyLimitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT;
 
   const refreshedNames: string[] = [];
+  const errors: string[] = [];
   let skippedCount = 0;
 
   try {
@@ -1339,55 +1341,65 @@ export async function refreshSimulatedDemoTelemetry(params: {
       }
 
       const facRef = doc(db, 'facilities', candidate.id);
-      const updatedName = await runTransaction(db, async (tx) => {
-        const snap = await tx.get(facRef);
-        if (!snap.exists()) return null;
-        const liveFac = snap.data() as ParkingFacility;
+      try {
+        const updatedName = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(facRef);
+          if (!snap.exists()) return null;
+          const liveFac = snap.data() as ParkingFacility;
 
-        if (
-          params.role === 'owner' &&
-          liveFac.ownerId !== params.uid &&
-          !(liveFac.authorizedOperatorUids?.includes(params.uid) ?? false)
-        ) {
-          return null;
-        }
+          if (
+            params.role === 'owner' &&
+            liveFac.ownerId !== params.uid &&
+            !(liveFac.authorizedOperatorUids?.includes(params.uid) ?? false)
+          ) {
+            return null;
+          }
 
-        const txNowMs = Date.now();
-        const txIso = new Date(txNowMs).toISOString();
-        const demoTelemetry = computeSimulatedDemoTelemetry(liveFac, txNowMs);
-        if (!demoTelemetry) return null;
+          const txNowMs = Date.now();
+          const txIso = new Date(txNowMs).toISOString();
+          const demoTelemetry = computeSimulatedDemoTelemetry(liveFac, txNowMs);
+          if (!demoTelemetry) return null;
 
-        const postFac: ParkingFacility = {
-          ...liveFac,
-          occupiedSpaces: demoTelemetry.occupiedSpaces,
-          availabilitySource: demoTelemetry.availabilitySource,
-          availabilityConfidence: demoTelemetry.availabilityConfidence,
-          lastUpdatedMs: demoTelemetry.lastUpdatedMs,
-          lastVerifiedAt: demoTelemetry.lastVerifiedAt,
-        };
-        const computed = computeAvailabilityState(postFac, freshnessMin, txNowMs, thresholdPct);
+          const postFac: ParkingFacility = {
+            ...liveFac,
+            occupiedSpaces: demoTelemetry.occupiedSpaces,
+            availabilitySource: demoTelemetry.availabilitySource,
+            availabilityConfidence: demoTelemetry.availabilityConfidence,
+            lastUpdatedMs: demoTelemetry.lastUpdatedMs,
+            lastVerifiedAt: demoTelemetry.lastVerifiedAt,
+          };
+          const computed = computeAvailabilityState(postFac, freshnessMin, txNowMs, thresholdPct);
 
-        tx.update(facRef, {
-          occupiedSpaces: demoTelemetry.occupiedSpaces,
-          availabilitySource: demoTelemetry.availabilitySource,
-          availabilityConfidence: demoTelemetry.availabilityConfidence,
-          lastUpdatedMs: demoTelemetry.lastUpdatedMs,
-          lastVerifiedAt: demoTelemetry.lastVerifiedAt,
-          evaluatedStatus: computed.state,
-          lastEvaluatedAt: txIso,
-          lastStatusReason: `[Simulated Demo] ${computed.statusReason}`.slice(0, 240),
-          lastEvaluationOrigin: 'scheduled_coordinator',
-          updatedAt: txIso,
+          tx.update(facRef, {
+            occupiedSpaces: demoTelemetry.occupiedSpaces,
+            availabilitySource: demoTelemetry.availabilitySource,
+            availabilityConfidence: demoTelemetry.availabilityConfidence,
+            lastUpdatedMs: demoTelemetry.lastUpdatedMs,
+            lastVerifiedAt: demoTelemetry.lastVerifiedAt,
+            evaluatedStatus: computed.state,
+            lastEvaluatedAt: txIso,
+            lastStatusReason: `[Simulated Demo] ${computed.statusReason}`.slice(0, 240),
+            lastEvaluationOrigin: 'scheduled_coordinator',
+            updatedAt: txIso,
+          });
+
+          return liveFac.name;
         });
 
-        return liveFac.name;
-      });
-
-      if (updatedName) {
-        refreshedNames.push(updatedName);
-      } else {
-        skippedCount += 1;
+        if (updatedName) {
+          refreshedNames.push(updatedName);
+        } else {
+          skippedCount += 1;
+        }
+      } catch (facErr) {
+        const msg = facErr instanceof Error ? facErr.message : String(facErr);
+        console.error(`[SmartLane] Demo telemetry refresh failed for ${candidate.id}:`, msg);
+        errors.push(`${candidate.id}: ${msg}`);
       }
+    }
+
+    if (refreshedNames.length === 0 && errors.length > 0) {
+      throw new Error(`Firestore refresh failed: ${errors.join('; ')}`);
     }
 
     if (refreshedNames.length > 0) {
@@ -1397,7 +1409,7 @@ export async function refreshSimulatedDemoTelemetry(params: {
         'REFRESH_SIMULATED_DEMO_TELEMETRY',
         'system',
         'demo_telemetry',
-        `Refreshed simulated demo telemetry for ${refreshedNames.length} active demo facilities at ${isoNow} (${skippedCount} skipped: real, closed, pending, or intentionally stale).`
+        `Refreshed simulated demo telemetry for ${refreshedNames.length} active demo facilities at ${isoNow} (${skippedCount} skipped${errors.length > 0 ? `, ${errors.length} failed` : ''}).`
       );
     }
 
@@ -1405,8 +1417,12 @@ export async function refreshSimulatedDemoTelemetry(params: {
       refreshedCount: refreshedNames.length,
       skippedCount,
       refreshedNames,
+      ...(errors.length > 0 ? { errors } : {}),
     };
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Firestore refresh failed:')) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, 'facilities');
   }
 }

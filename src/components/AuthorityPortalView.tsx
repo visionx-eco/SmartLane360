@@ -280,13 +280,20 @@ export const AuthorityPortalView: React.FC<AuthorityPortalViewProps> = ({
     setNotice(null);
     try {
       const res = await onRefreshDemoTelemetry();
-      setNotice({
-        type: 'success',
-        text:
-          res.refreshedCount > 0
-            ? `Refreshed SIMULATED DEMO AVAILABILITY for ${res.refreshedCount} active demo facility(ies). Skipped ${res.skippedCount} (real operator sites, closed/pending lots, and intentionally stale UNKNOWN lot).`
-            : `No eligible active demo facilities required refresh (${res.skippedCount} skipped).`,
-      });
+      if (res.errors && res.errors.length > 0) {
+        setNotice({
+          type: 'error',
+          text: `Refreshed ${res.refreshedCount} demo facility(ies), skipped ${res.skippedCount}, FAILED ${res.errors.length}: ${res.errors[0]}`,
+        });
+      } else {
+        setNotice({
+          type: 'success',
+          text:
+            res.refreshedCount > 0
+              ? `Refreshed SIMULATED DEMO AVAILABILITY for ${res.refreshedCount} active demo facility(ies). Skipped ${res.skippedCount} (real operator sites, closed/pending lots, and intentionally stale UNKNOWN lot).`
+              : `No eligible active demo facilities required refresh (${res.skippedCount} skipped).`,
+        });
+      }
     } catch (err) {
       setNotice({
         type: 'error',

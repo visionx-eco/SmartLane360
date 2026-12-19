@@ -278,6 +278,7 @@ export async function runScheduledAvailabilityCycle(params: {
   const freshnessMin = params.policyFreshnessMin ?? DEFAULT_FRESHNESS_LIMIT_MIN;
   const thresholdPct = params.policyLimitedThresholdPct ?? DEFAULT_LIMITED_THRESHOLD_PCT;
   const allowDemoRefresh = params.refreshDemoTelemetry !== false;
+  const facilityErrors: string[] = [];
 
   try {
     for (const candidateFac of authorizedFacilities) {
@@ -301,55 +302,97 @@ export async function runScheduledAvailabilityCycle(params: {
       }
 
       const facRef = doc(db, 'facilities', candidateFac.id);
-      const txResult = await runTransaction(db, async (tx) => {
-        const facSnap = await tx.get(facRef);
-        if (!facSnap.exists()) return null;
-        const liveFac = facSnap.data() as ParkingFacility;
+      let txResult: CoordinatorCycleReport['statusChanges'][number] | null = null;
+      try {
+        txResult = await runTransaction(db, async (tx) => {
+          const facSnap = await tx.get(facRef);
+          if (!facSnap.exists()) return null;
+          const liveFac = facSnap.data() as ParkingFacility;
 
-        // Re-check authorization inside transaction
-        if (
-          params.role === 'owner' &&
-          liveFac.ownerId !== params.uid &&
-          !(liveFac.authorizedOperatorUids?.includes(params.uid) ?? false)
-        ) {
-          return null;
-        }
+          // Re-check authorization inside transaction
+          if (
+            params.role === 'owner' &&
+            liveFac.ownerId !== params.uid &&
+            !(liveFac.authorizedOperatorUids?.includes(params.uid) ?? false)
+          ) {
+            return null;
+          }
 
-        const txNowMs = Date.now();
-        const txIso = new Date(txNowMs).toISOString();
-        const demoTelemetry =
-          allowDemoRefresh && shouldRefreshSimulatedDemoTelemetry(liveFac, txNowMs)
-            ? computeSimulatedDemoTelemetry(liveFac, txNowMs)
-            : null;
+          const txNowMs = Date.now();
+          const txIso = new Date(txNowMs).toISOString();
+          const demoTelemetry =
+            allowDemoRefresh && shouldRefreshSimulatedDemoTelemetry(liveFac, txNowMs)
+              ? computeSimulatedDemoTelemetry(liveFac, txNowMs)
+              : null;
 
-        if (demoTelemetry) {
-          // Controlled simulated telemetry refresh for eligible active approved `isDemo` facilities ONLY.
-          // Real (`isDemo === false`), closed, suspended, rejected, and intentionally stale demo lots never enter this branch.
-          const postDemoFac: ParkingFacility = {
-            ...liveFac,
-            occupiedSpaces: demoTelemetry.occupiedSpaces,
-            availabilitySource: demoTelemetry.availabilitySource,
-            availabilityConfidence: demoTelemetry.availabilityConfidence,
-            lastUpdatedMs: demoTelemetry.lastUpdatedMs,
-            lastVerifiedAt: demoTelemetry.lastVerifiedAt,
-          };
-          const liveComputed = computeAvailabilityState(
-            postDemoFac,
-            freshnessMin,
-            txNowMs,
-            thresholdPct
-          );
+          if (demoTelemetry) {
+            // Controlled simulated telemetry refresh for eligible active approved `isDemo` facilities ONLY.
+            // Real (`isDemo === false`), closed, suspended, rejected, and intentionally stale demo lots never enter this branch.
+            const postDemoFac: ParkingFacility = {
+              ...liveFac,
+              occupiedSpaces: demoTelemetry.occupiedSpaces,
+              availabilitySource: demoTelemetry.availabilitySource,
+              availabilityConfidence: demoTelemetry.availabilityConfidence,
+              lastUpdatedMs: demoTelemetry.lastUpdatedMs,
+              lastVerifiedAt: demoTelemetry.lastVerifiedAt,
+            };
+            const liveComputed = computeAvailabilityState(
+              postDemoFac,
+              freshnessMin,
+              txNowMs,
+              thresholdPct
+            );
+            const previousStatus = liveFac.evaluatedStatus || 'UNSET';
+
+            tx.update(facRef, {
+              occupiedSpaces: demoTelemetry.occupiedSpaces,
+              availabilitySource: demoTelemetry.availabilitySource,
+              availabilityConfidence: demoTelemetry.availabilityConfidence,
+              lastUpdatedMs: demoTelemetry.lastUpdatedMs,
+              lastVerifiedAt: demoTelemetry.lastVerifiedAt,
+              evaluatedStatus: liveComputed.state,
+              lastEvaluatedAt: txIso,
+              lastStatusReason: `[Simulated Demo] ${liveComputed.statusReason}`.slice(0, 240),
+              lastEvaluationOrigin: 'scheduled_coordinator',
+              updatedAt: txIso,
+            });
+
+            if (liveFac.evaluatedStatus !== liveComputed.state) {
+              const auditId = `aud_${txNowMs}_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+              const auditEntry: AuditLog = {
+                id: auditId,
+                actorUid: params.uid,
+                actorRole: params.role,
+                action: 'AUTO_AVAILABILITY_EVALUATION',
+                targetType: 'facility',
+                targetId: liveFac.id,
+                details: `[SIMULATED DEMO] ${liveFac.name}: ${previousStatus} -> ${liveComputed.state} (${liveComputed.statusReason})`.slice(0, 400),
+                createdAt: txIso,
+              };
+              tx.set(doc(db, 'auditLogs', auditId), auditEntry);
+            }
+
+            return {
+              facilityId: liveFac.id,
+              facilityName: liveFac.name,
+              fromStatus: previousStatus,
+              toStatus: liveComputed.state,
+              reason: liveComputed.statusReason,
+            };
+          }
+
+          const liveComputed = computeAvailabilityState(liveFac, freshnessMin, txNowMs, thresholdPct);
+
+          if (!hasMeaningfulEvaluationChange(liveFac, liveComputed)) {
+            return null;
+          }
+
           const previousStatus = liveFac.evaluatedStatus || 'UNSET';
-
+          // CRITICAL: Never advance lastVerifiedAt or lastUpdatedMs for real or intentionally stale facilities on scheduled evaluation sweeps
           tx.update(facRef, {
-            occupiedSpaces: demoTelemetry.occupiedSpaces,
-            availabilitySource: demoTelemetry.availabilitySource,
-            availabilityConfidence: demoTelemetry.availabilityConfidence,
-            lastUpdatedMs: demoTelemetry.lastUpdatedMs,
-            lastVerifiedAt: demoTelemetry.lastVerifiedAt,
             evaluatedStatus: liveComputed.state,
             lastEvaluatedAt: txIso,
-            lastStatusReason: `[Simulated Demo] ${liveComputed.statusReason}`.slice(0, 240),
+            lastStatusReason: liveComputed.statusReason.slice(0, 240),
             lastEvaluationOrigin: 'scheduled_coordinator',
             updatedAt: txIso,
           });
@@ -363,7 +406,7 @@ export async function runScheduledAvailabilityCycle(params: {
               action: 'AUTO_AVAILABILITY_EVALUATION',
               targetType: 'facility',
               targetId: liveFac.id,
-              details: `[SIMULATED DEMO] ${liveFac.name}: ${previousStatus} -> ${liveComputed.state} (${liveComputed.statusReason})`.slice(0, 400),
+              details: `${liveFac.name}: ${previousStatus} -> ${liveComputed.state} (${liveComputed.statusReason})`.slice(0, 400),
               createdAt: txIso,
             };
             tx.set(doc(db, 'auditLogs', auditId), auditEntry);
@@ -376,52 +419,21 @@ export async function runScheduledAvailabilityCycle(params: {
             toStatus: liveComputed.state,
             reason: liveComputed.statusReason,
           };
-        }
-
-        const liveComputed = computeAvailabilityState(liveFac, freshnessMin, txNowMs, thresholdPct);
-
-        if (!hasMeaningfulEvaluationChange(liveFac, liveComputed)) {
-          return null;
-        }
-
-        const previousStatus = liveFac.evaluatedStatus || 'UNSET';
-        // CRITICAL: Never advance lastVerifiedAt or lastUpdatedMs for real or intentionally stale facilities on scheduled evaluation sweeps
-        tx.update(facRef, {
-          evaluatedStatus: liveComputed.state,
-          lastEvaluatedAt: txIso,
-          lastStatusReason: liveComputed.statusReason.slice(0, 240),
-          lastEvaluationOrigin: 'scheduled_coordinator',
-          updatedAt: txIso,
         });
-
-        if (liveFac.evaluatedStatus !== liveComputed.state) {
-          const auditId = `aud_${txNowMs}_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-          const auditEntry: AuditLog = {
-            id: auditId,
-            actorUid: params.uid,
-            actorRole: params.role,
-            action: 'AUTO_AVAILABILITY_EVALUATION',
-            targetType: 'facility',
-            targetId: liveFac.id,
-            details: `${liveFac.name}: ${previousStatus} -> ${liveComputed.state} (${liveComputed.statusReason})`.slice(0, 400),
-            createdAt: txIso,
-          };
-          tx.set(doc(db, 'auditLogs', auditId), auditEntry);
-        }
-
-        return {
-          facilityId: liveFac.id,
-          facilityName: liveFac.name,
-          fromStatus: previousStatus,
-          toStatus: liveComputed.state,
-          reason: liveComputed.statusReason,
-        };
-      });
+      } catch (facErr) {
+        const facMsg = facErr instanceof Error ? facErr.message : String(facErr);
+        console.error(`[SmartLane Coordinator] Transaction failed for ${candidateFac.id}:`, facMsg);
+        facilityErrors.push(`${candidateFac.id}: ${facMsg.slice(0, 120)}`);
+      }
 
       if (txResult) {
         updatedCount += 1;
         statusChanges.push(txResult);
       }
+    }
+
+    if (!runError && facilityErrors.length > 0) {
+      runError = `${facilityErrors.length} facility update(s) failed: ${facilityErrors[0]}`.slice(0, 220);
     }
   } catch (err) {
     runError = err instanceof Error ? err.message.slice(0, 220) : 'Scheduled evaluation failed';
@@ -480,7 +492,8 @@ export async function releaseSchedulerLease(params: {
         updatedAt: isoNow,
       });
     });
-  } catch {
+  } catch (releaseErr) {
     // Best-effort release; if network or auth already dropped, 25s execution TTL allows clean recovery.
+    console.warn('[SmartLane Coordinator] Lease release failed:', releaseErr);
   }
 }
